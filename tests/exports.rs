@@ -1,0 +1,87 @@
+//! The C exports driven in-process, the way the host drives them: JSON in,
+//! JSON out, every returned string handed back to `bddkit_free_string`. Needs
+//! no `bddkit` binary and no server.
+
+#![allow(
+    clippy::expect_used,
+    clippy::unwrap_used,
+    reason = "`allow-*-in-tests` covers only `#[test]` functions, not the helpers here"
+)]
+
+mod common;
+
+use std::ffi::c_char;
+use std::ptr::null;
+
+use bddkit_vault::*;
+use common::{call, cstr};
+use serde_json::json;
+
+#[test]
+fn the_manifest_is_what_the_host_loads() {
+    assert_eq!(bddkit_abi_version(), 5);
+    let manifest = call(bddkit_manifest());
+    assert_eq!(manifest["name"], "vault");
+    assert_eq!(manifest["groups"], json!(["vault"]));
+    assert_eq!(manifest["concurrency"], "shared");
+    assert_eq!(manifest["eager_init"], json!(["vault"]));
+    assert!(
+        manifest.get("handle_scope").is_none(),
+        "one handle per instance"
+    );
+    let fields = manifest["fields"]["vault"].as_array().expect("an array");
+    let timeout = fields
+        .iter()
+        .find(|f| f["name"] == "timeout_secs")
+        .expect("timeout_secs");
+    assert_eq!(timeout["type"], "number");
+    assert!(
+        fields.iter().all(|f| f["example"].is_string()
+            && ["string", "boolean", "number", "nonscalar"].contains(&f["type"].as_str().unwrap())),
+        "the host refuses a non-string example and a type outside its four"
+    );
+    assert_eq!(call(bddkit_list_steps()), json!([]));
+}
+
+#[test]
+fn an_instance_gets_a_distinct_handle_that_drops_once() {
+    let request = cstr(r#"{"group":"vault","instance":"a","config":{},"options":{}}"#);
+    let first = call(bddkit_init_instance(request.as_ptr()));
+    let second = call(bddkit_init_instance(request.as_ptr()));
+    assert_eq!(first["ok"], true, "{first}");
+    assert_ne!(first["handle"], second["handle"]);
+    let handle = first["handle"].as_u64().expect("handle");
+    assert_eq!(call(bddkit_drop_instance(handle))["ok"], true);
+    assert_eq!(call(bddkit_drop_instance(handle))["ok"], false);
+    let step = call(bddkit_dispatch(handle, 0, request.as_ptr()));
+    assert_eq!(step["status"], "fatal", "{step}");
+}
+
+#[test]
+fn every_export_that_takes_text_answers_json_for_null_and_for_garbage() {
+    let garbage = cstr("{not json");
+    let exports: [extern "C" fn(*const c_char) -> *mut c_char; 2] =
+        [bddkit_validate_config, bddkit_init_instance];
+    for export in exports {
+        for argument in [null(), garbage.as_ptr()] {
+            let reply = call(export(argument));
+            assert_eq!(reply["ok"], false, "{reply}");
+            assert!(reply["error"].is_string(), "{reply}");
+        }
+    }
+    for argument in [null(), garbage.as_ptr()] {
+        let reply = call(bddkit_dispatch(1, 0, argument));
+        assert_eq!(reply["status"], "fatal", "{reply}");
+    }
+}
+
+#[test]
+fn free_string_frees_what_the_plugin_allocated_and_accepts_null() {
+    let reply = bddkit_manifest();
+    assert!(!reply.is_null());
+    // SAFETY: `reply` came from this library's `bddkit_manifest` and is freed
+    // exactly once, here.
+    unsafe { bddkit_free_string(reply) };
+    // SAFETY: a null pointer is the documented no-op.
+    unsafe { bddkit_free_string(std::ptr::null_mut()) };
+}
