@@ -20,7 +20,7 @@ The authoring contract is `docs/plugin-authoring.md` in the `bddkit/bddkit` repo
 
 ## Layout
 
-`src/lib.rs` exports, manifest, guard, handle table · `src/config.rs` the instance config's keys · `tests/exports.rs` the exports in-process · `tests/host.rs` the real `bddkit` binary and this crate's `cdylib` · `tests/common/` what they share.
+`src/lib.rs` exports, manifest, guard, handle table · `src/config.rs` the instance config's keys and shape validation · `src/provider.rs` the `vault`/`openbao` adapter trait and the two-layer unsupported-step check · `tests/exports.rs` the exports in-process · `tests/host.rs` the real `bddkit` binary and this crate's `cdylib` · `tests/common/` what they share.
 
 ## Dev workflow
 

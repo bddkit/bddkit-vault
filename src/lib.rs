@@ -9,14 +9,17 @@
 //! the run has more than one worker.
 
 mod config;
+mod provider;
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Value, json};
+
+use provider::Provider;
 
 /// The plugin ABI this library is built for.
 const ABI: u32 = 5;
@@ -96,12 +99,50 @@ pub extern "C" fn bddkit_list_steps() -> *mut c_char {
     guard("envelope", || "[]".to_string())
 }
 
-/// What an instance body can be checked for without a server. For now it only
-/// refuses a request that is not JSON: the keys are checked by the config task.
+/// Every provider at least one declared instance named, across every call to
+/// `bddkit_validate_config` of this run — even an instance whose config is
+/// otherwise refused, so layer 1 sees exactly what the config declared, not
+/// only what happened to validate. Sorted so the layer-1 error names them in
+/// a fixed order. `bddkit_validate_step` checks a step against this set; the
+/// run loads exactly one config per process, so the set never mixes two runs.
+static DECLARED_PROVIDERS: LazyLock<Mutex<BTreeSet<Provider>>> = LazyLock::new(Mutex::default);
+
+fn declared_providers() -> MutexGuard<'static, BTreeSet<Provider>> {
+    DECLARED_PROVIDERS
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The `provider` key, read on its own and independently of whether the
+/// rest of the config is valid: `vault` when the key is absent, the parsed
+/// provider when it names one, `None` when it names neither (that config is
+/// refused anyway, for a reason this plugin cannot attribute to a provider).
+fn declared_provider(config: &Value) -> Option<Provider> {
+    match config.get("provider").and_then(Value::as_str) {
+        None => Some(Provider::Vault),
+        Some(name) => Provider::parse(name).ok(),
+    }
+}
+
+/// Parsed and checked without a network; the shape rules live in
+/// `config::VaultConfig::parse`. `secrets` is always read from the raw
+/// config, straight from the JSON, so an `ok` and a refused reply mask the
+/// same values the same way.
 fn validate(request: &str) -> String {
-    match serde_json::from_str::<Value>(request) {
-        Ok(_) => ok(),
-        Err(error) => err(&format!("malformed request: {error}")),
+    let value: Value = match serde_json::from_str(request) {
+        Ok(v) => v,
+        Err(error) => return err(&format!("malformed request: {error}")),
+    };
+    if let Some(provider) = declared_provider(&value["config"]) {
+        declared_providers().insert(provider);
+    }
+    let secrets = config::raw_secrets(&value["config"]);
+    match config::VaultConfig::parse(&value["config"]) {
+        Ok(cfg) => {
+            let detail = provider::adapter(cfg.provider).detail(&cfg);
+            json!({"ok": true, "detail": detail, "secrets": secrets}).to_string()
+        }
+        Err(error) => json!({"ok": false, "error": error, "secrets": secrets}).to_string(),
     }
 }
 
@@ -110,23 +151,52 @@ pub extern "C" fn bddkit_validate_config(request: *const c_char) -> *mut c_char 
     guard("envelope", move || validate(&input(request)))
 }
 
-/// A handle is an index into this table, never a pointer.
-static HANDLES: LazyLock<Mutex<HashSet<u64>>> = LazyLock::new(Mutex::default);
+/// Layer 1: a step no declared provider supports is rejected before the run.
+/// The decoded request is unused past this point — the question is answered
+/// entirely by which providers `bddkit_validate_config` has already seen,
+/// never by this particular step's own arguments — but it is still decoded
+/// inside the guard, like every request.
+#[unsafe(no_mangle)]
+pub extern "C" fn bddkit_validate_step(index: u32, request: *const c_char) -> *mut c_char {
+    guard("envelope", move || {
+        let _ = input(request);
+        let declared = declared_providers();
+        let adapters: Vec<&dyn provider::Adapter> =
+            declared.iter().copied().map(provider::adapter).collect();
+        match provider::check_step(index, &adapters) {
+            Ok(()) => ok(),
+            Err(error) => err(&error),
+        }
+    })
+}
+
+/// A handle is an index into this table, never a pointer; it carries the
+/// instance's name and provider so dispatch can name them in a layer-2
+/// refusal without a separate lookup.
+static HANDLES: LazyLock<Mutex<HashMap<u64, (String, Provider)>>> = LazyLock::new(Mutex::default);
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
-/// Nothing can panic under this lock (an insert, a remove), and the table
-/// holds no half-updated state if it ever did.
-fn handles() -> MutexGuard<'static, HashSet<u64>> {
+/// Nothing can panic under this lock (a lookup, an insert, a remove), and
+/// the table holds no half-updated state if it ever did.
+fn handles() -> MutexGuard<'static, HashMap<u64, (String, Provider)>> {
     HANDLES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Opens no connection yet: the login arrives with the login task.
+/// Opens no connection yet: the login arrives with the login task (#5). The
+/// config is parsed again here, exactly as `validate_config` already
+/// checked it, so the handle always carries a real provider.
 fn init(request: &str) -> String {
-    if let Err(error) = serde_json::from_str::<Value>(request) {
-        return err(&format!("malformed request: {error}"));
-    }
+    let value: Value = match serde_json::from_str(request) {
+        Ok(v) => v,
+        Err(error) => return err(&format!("malformed request: {error}")),
+    };
+    let instance = value["instance"].as_str().unwrap_or_default().to_string();
+    let cfg = match config::VaultConfig::parse(&value["config"]) {
+        Ok(cfg) => cfg,
+        Err(error) => return err(&error),
+    };
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    handles().insert(handle);
+    handles().insert(handle, (instance, cfg.provider));
     json!({"ok": true, "handle": handle}).to_string()
 }
 
@@ -144,8 +214,14 @@ pub extern "C" fn bddkit_dispatch(
     guard("dispatch", move || {
         // Decoded inside the guard, like every request.
         let _ = input(request);
-        if !handles().contains(&handle) {
+        let Some((instance, provider)) = handles().get(&handle).cloned() else {
             return r#"{"status":"fatal","error":"unknown handle"}"#.to_string();
+        };
+        // Layer 2: the selected instance's own provider does not support
+        // this step.
+        let adapter = provider::adapter(provider);
+        if let Err(error) = provider::check_dispatch_with(step_index, &instance, adapter) {
+            return json!({"status": "fatal", "error": error, "class": "input"}).to_string();
         }
         json!({"status": "fatal", "error": format!("unknown step {step_index}")}).to_string()
     })
@@ -154,7 +230,7 @@ pub extern "C" fn bddkit_dispatch(
 #[unsafe(no_mangle)]
 pub extern "C" fn bddkit_drop_instance(handle: u64) -> *mut c_char {
     guard("envelope", move || {
-        if handles().remove(&handle) {
+        if handles().remove(&handle).is_some() {
             ok()
         } else {
             err("unknown handle")
