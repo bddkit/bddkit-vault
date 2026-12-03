@@ -1,10 +1,10 @@
-//! Provider adapters: everything server-specific. The login path and body,
-//! parsing the login reply, the KV preflight and the transit ciphertext
-//! format arrive with the issues that use them (#5, #7, phase 2 transit);
-//! `vault` and `openbao` delegate to one shared implementation there, so a
-//! new provider is a new adapter, never an `if` in a step. This issue adds
-//! the adapter, `detail`, and the two-layer "a step no provider supports"
-//! check that later steps plug into without any change here.
+//! Provider adapters: everything server-specific. The login path and body
+//! (`login.rs`) and the KV preflight (`kv.rs`) are already shared by both
+//! providers; the transit ciphertext format arrives with phase 2. `vault`
+//! and `openbao` delegate to one shared implementation, so a new provider is
+//! a new adapter, never an `if` in a step. This module is the adapter,
+//! `detail`, and the two-layer "a step no provider supports" check that
+//! later steps plug into without any change here.
 
 use crate::config::VaultConfig;
 

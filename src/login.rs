@@ -33,13 +33,6 @@ struct Lease {
     from_login: bool,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called by `ensure`, wired in by the KV preflight (#7) and transit (#9); this issue's own tests call `ensure` directly"
-    )
-)]
 fn expired(lease: &Lease, clock: &dyn Clock) -> bool {
     if lease.duration.is_zero() {
         return false;
@@ -76,15 +69,9 @@ impl Session {
         Ok(())
     }
 
-    /// Before a request (wired in by #7/#9): the token to send, renewing or
-    /// re-logging in first when under a third of the lease is left.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired in by the KV preflight (#7) and transit (#9); this issue's own tests call it directly"
-        )
-    )]
+    /// Before a request: the token to send, renewing or re-logging in first
+    /// when under a third of the lease is left. Wired in by the KV preflight
+    /// (`kv::request`); transit (#9) will call it the same way.
     pub fn ensure(
         &self,
         cfg: &VaultConfig,
@@ -114,13 +101,6 @@ impl Session {
     /// with the fresh token to retry with (`Ok(Some(token))`). If another
     /// caller already replaced the token behind this one's back, no new
     /// login happens here — the fresh token is simply handed back.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "wired in by the KV preflight (#7) and transit (#9); this issue's own tests call it directly"
-        )
-    )]
     pub fn on_forbidden(
         &self,
         used_token: &str,
@@ -184,10 +164,6 @@ impl Session {
 
 /// Renews when the lease allows it and the renewal is not shorter than what
 /// was requested (the `max_ttl` case); logs in again otherwise.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called only by `ensure`, see its own reason")
-)]
 fn renew_or_relogin(
     cfg: &VaultConfig,
     http: &reqwest::Client,
@@ -203,6 +179,8 @@ fn renew_or_relogin(
     fresh_login(cfg, http, clock)
 }
 
+/// `v1/<path>` under the instance's address; the KV preflight and the KV
+/// requests build on it too, so it is `pub(crate)` rather than duplicated.
 pub(crate) fn url(cfg: &VaultConfig, path: &str) -> String {
     format!("{}/v1/{path}", cfg.address.trim_end_matches('/'))
 }
@@ -212,7 +190,8 @@ pub(crate) fn url(cfg: &VaultConfig, path: &str) -> String {
 /// body). `on_forbidden` is the one caller that reads `status`: it needs to
 /// tell "the token is dead" (401/403) from any other failure, which is not
 /// safe to treat as a dead token. `probe.rs` reads both fields to tell its
-/// four live-check failures apart.
+/// four live-check failures apart; `pub(crate)` so the KV layer can tell a
+/// server refusal from a transport failure the same way.
 pub(crate) struct RequestError {
     pub(crate) status: Option<reqwest::StatusCode>,
     pub(crate) message: String,
@@ -282,7 +261,10 @@ pub(crate) fn classify_connect_error(
 }
 
 /// One request, with the namespace header on every call as the config
-/// requires, and the token header when there is one to send.
+/// requires, and the token header when there is one to send. `content_type`
+/// is a parameter rather than a literal because the KV patch step needs
+/// `application/merge-patch+json`; every other caller passes the plain JSON
+/// one. `pub(crate)`: the KV layer (`kv.rs`) and `probe.rs` build on it too.
 pub(crate) async fn request_json(
     http: &reqwest::Client,
     method: reqwest::Method,
@@ -290,6 +272,7 @@ pub(crate) async fn request_json(
     namespace: Option<&str>,
     token: Option<&str>,
     body: Option<Value>,
+    content_type: &str,
 ) -> Result<Value, RequestError> {
     let no_status = |message: String| RequestError {
         status: None,
@@ -304,7 +287,7 @@ pub(crate) async fn request_json(
     }
     if let Some(body) = &body {
         request = request
-            .header("content-type", "application/json")
+            .header("content-type", content_type)
             .body(serde_json::to_string(body).unwrap_or_default());
     }
     let response = request
@@ -356,16 +339,10 @@ fn lookup_self(
         cfg.namespace.as_deref(),
         Some(token),
         None,
+        "application/json",
     ))
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "called only by `renew_or_relogin`, see its own reason"
-    )
-)]
 fn renew_self(
     cfg: &VaultConfig,
     http: &reqwest::Client,
@@ -380,6 +357,7 @@ fn renew_self(
         cfg.namespace.as_deref(),
         Some(&current.token),
         Some(body),
+        "application/json",
     ))?;
     let Some(lease_duration) = reply["auth"]["lease_duration"].as_u64() else {
         return Err("renew-self reply has no auth.lease_duration".to_string());
@@ -401,6 +379,7 @@ fn revoke_self(http: &reqwest::Client, cfg: &VaultConfig, token: &str) -> Result
         cfg.namespace.as_deref(),
         Some(token),
         None,
+        "application/json",
     ))?;
     Ok(())
 }
@@ -438,6 +417,7 @@ fn log_in(cfg: &VaultConfig, http: &reqwest::Client) -> Result<String, String> {
         cfg.namespace.as_deref(),
         None,
         Some(login_body(cfg)?),
+        "application/json",
     ))?;
     reply["auth"]["client_token"]
         .as_str()

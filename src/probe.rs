@@ -101,6 +101,7 @@ async fn obtain_token(cfg: &VaultConfig, http: &reqwest::Client) -> Result<(Stri
         cfg.namespace.as_deref(),
         None,
         Some(body),
+        "application/json",
     )
     .await
     .map_err(classify_response_error)?;
@@ -124,6 +125,7 @@ async fn lookup_self(
         cfg.namespace.as_deref(),
         Some(token),
         None,
+        "application/json",
     )
     .await
     .map_err(classify_response_error)?;
@@ -169,6 +171,7 @@ async fn revoke(cfg: &VaultConfig, http: &reqwest::Client, token: &str) -> Resul
         cfg.namespace.as_deref(),
         Some(token),
         None,
+        "application/json",
     )
     .await
     .map(|_| ())
