@@ -43,15 +43,16 @@ fn the_manifest_is_what_the_host_loads() {
     assert_eq!(call(bddkit_list_steps()), json!([]));
 }
 
-fn token_instance_request() -> std::ffi::CString {
-    cstr(
-        r#"{"group":"vault","instance":"a","config":{"address":"http://127.0.0.1:8200","method":"token","token":"dev-only-token"},"options":{}}"#,
-    )
+fn token_instance_request(address: &str) -> std::ffi::CString {
+    cstr(&format!(
+        r#"{{"group":"vault","instance":"a","config":{{"address":"{address}","method":"token","token":"dev-only-token"}},"options":{{}}}}"#,
+    ))
 }
 
 #[test]
 fn an_instance_gets_a_distinct_handle_that_drops_once() {
-    let request = token_instance_request();
+    let (address, revokes) = common::spawn_vault_stub();
+    let request = token_instance_request(&address);
     let first = call(bddkit_init_instance(request.as_ptr()));
     let second = call(bddkit_init_instance(request.as_ptr()));
     assert_eq!(first["ok"], true, "{first}");
@@ -61,6 +62,44 @@ fn an_instance_gets_a_distinct_handle_that_drops_once() {
     assert_eq!(call(bddkit_drop_instance(handle))["ok"], false);
     let step = call(bddkit_dispatch(handle, 0, request.as_ptr()));
     assert_eq!(step["status"], "fatal", "{step}");
+    assert_eq!(
+        revokes.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "method: token is never revoked"
+    );
+}
+
+fn approle_instance_request(address: &str) -> std::ffi::CString {
+    cstr(&format!(
+        r#"{{"group":"vault","instance":"a","config":{{"address":"{address}","method":"approle","role_id":"r","secret_id":"s"}},"options":{{}}}}"#,
+    ))
+}
+
+#[test]
+fn drop_instance_revokes_a_token_a_login_obtained() {
+    let (address, revokes) = common::spawn_vault_stub();
+    let request = approle_instance_request(&address);
+    let reply = call(bddkit_init_instance(request.as_ptr()));
+    assert_eq!(reply["ok"], true, "{reply}");
+    let handle = reply["handle"].as_u64().expect("handle");
+    assert_eq!(call(bddkit_drop_instance(handle))["ok"], true);
+    assert_eq!(revokes.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[test]
+fn a_refused_eager_login_answers_ok_false_with_vaults_own_error() {
+    let (address, _revokes) = common::spawn_vault_stub();
+    let request = cstr(&format!(
+        r#"{{"group":"vault","instance":"a","config":{{"address":"{address}","method":"approle","role_id":"r","secret_id":"wrong"}},"options":{{}}}}"#,
+    ));
+    let reply = call(bddkit_init_instance(request.as_ptr()));
+    assert_eq!(reply["ok"], false, "{reply}");
+    let error = reply["error"].as_str().unwrap_or_default();
+    assert!(error.contains("invalid role or secret ID"), "{error}");
+    assert!(
+        !error.contains("wrong"),
+        "the secret_id itself must never be quoted: {error}"
+    );
 }
 
 #[test]

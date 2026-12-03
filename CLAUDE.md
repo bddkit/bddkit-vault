@@ -20,7 +20,7 @@ The authoring contract is `docs/plugin-authoring.md` in the `bddkit/bddkit` repo
 
 ## Layout
 
-`src/lib.rs` exports, manifest, guard, handle table · `src/config.rs` the instance config's keys and shape validation · `src/provider.rs` the `vault`/`openbao` adapter trait and the two-layer unsupported-step check · `tests/exports.rs` the exports in-process · `tests/host.rs` the real `bddkit` binary and this crate's `cdylib` · `tests/common/` what they share.
+`src/lib.rs` exports, manifest, guard, handle table · `src/config.rs` the instance config's keys and shape validation · `src/provider.rs` the `vault`/`openbao` adapter trait and the two-layer unsupported-step check · `src/login.rs` the token's life for one run: login, lazy renewal, 403 handling, revoke, all single-flight under one mutex · `src/clock.rs` the injectable clock `login.rs` reads · `src/runtime.rs` the one tokio runtime a synchronous FFI export drives · `tests/exports.rs` the exports in-process · `tests/host.rs` the real `bddkit` binary and this crate's `cdylib` · `tests/common/` what they share, including the in-process Vault stub.
 
 ## Dev workflow
 

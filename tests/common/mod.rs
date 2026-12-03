@@ -140,3 +140,85 @@ pub fn call(reply: *mut c_char) -> Value {
 pub fn cstr(text: &str) -> CString {
     CString::new(text).expect("no NUL")
 }
+
+/// A minimal Vault server: `lookup-self` accepts `dev-only-token`,
+/// `auth/approle/login` accepts `role_id`/`secret_id` `r`/`s`, and
+/// `revoke-self` answers 204 and counts the call (the returned `Arc`), so a
+/// caller can prove revoke-on-drop actually happened rather than just that
+/// the exit code stayed 0. Runs on its own thread for the life of the test
+/// process, so a real `bddkit_init_instance` (and, for the host subprocess
+/// tests, a real `bddkit run`) has something to log in against.
+pub fn spawn_vault_stub() -> (String, std::sync::Arc<std::sync::atomic::AtomicU32>) {
+    use axum::extract::State;
+    use axum::http::{HeaderMap, StatusCode};
+    use axum::routing::{get, post};
+    use axum::{Json, Router};
+    use serde_json::{Value, json};
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicU32, Ordering};
+
+    async fn lookup(headers: HeaderMap) -> (StatusCode, Json<Value>) {
+        let token = headers
+            .get("x-vault-token")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        if token == "dev-only-token" || token == "s.approle-tok" {
+            (
+                StatusCode::OK,
+                Json(json!({"data": {"ttl": 3600, "renewable": false}})),
+            )
+        } else {
+            (
+                StatusCode::FORBIDDEN,
+                Json(json!({"errors": ["permission denied"]})),
+            )
+        }
+    }
+
+    async fn login(body: String) -> (StatusCode, Json<Value>) {
+        let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+        if parsed["role_id"] == "r" && parsed["secret_id"] == "s" {
+            (
+                StatusCode::OK,
+                Json(json!({"auth": {
+                    "client_token": "s.approle-tok",
+                    "lease_duration": 3600,
+                    "renewable": false,
+                }})),
+            )
+        } else {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"errors": ["invalid role or secret ID"]})),
+            )
+        }
+    }
+
+    async fn revoke(State(revokes): State<Arc<AtomicU32>>) -> StatusCode {
+        revokes.fetch_add(1, Ordering::SeqCst);
+        StatusCode::NO_CONTENT
+    }
+
+    let revokes = Arc::new(AtomicU32::new(0));
+    let app = Router::new()
+        .route("/v1/auth/token/lookup-self", get(lookup))
+        .route("/v1/auth/approle/login", post(login))
+        .route(
+            "/v1/auth/token/revoke-self",
+            post(revoke).with_state(Arc::clone(&revokes)),
+        );
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
+        runtime.block_on(async move {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            tx.send(listener.local_addr().expect("local_addr"))
+                .expect("send addr");
+            axum::serve(listener, app).await.expect("serve");
+        });
+    });
+    let addr: std::net::SocketAddr = rx.recv().expect("addr");
+    (format!("http://{addr}"), revokes)
+}
