@@ -2,20 +2,24 @@
 //! OpenBao. Written against docs/plugin-authoring.md; it must never need the
 //! host's source.
 //!
-//! There is no step yet (#7 KV, phase 2 transit), so `bddkit_dispatch` always
-//! answers "unknown step"; `init` and `drop` already do real work, the
-//! token's login lifecycle (`login.rs`). `bddkit_probe_config` (`probe.rs`)
-//! is the live, stateless check behind `bddkit doctor --live`. The plugin
-//! holds no scenario state, so it exports none of `bddkit_reset_scenario`,
+//! The KV steps (`steps.rs`) are the first real ones (phase 2 adds transit);
+//! `init` and `drop` do the token's login lifecycle (`login.rs`), and the KV
+//! preflight (`kv.rs`) resolves a path's mount and version once, caching it
+//! on the `Handle`. `bddkit_probe_config` (`probe.rs`) is the live,
+//! stateless check behind `bddkit doctor --live`. The plugin holds no
+//! scenario state, so it exports none of `bddkit_reset_scenario`,
 //! `bddkit_select_instance` and `bddkit_failure_context`: the host refuses a
 //! `shared` plugin that does when the run has more than one worker.
 
 mod clock;
 mod config;
+mod kv;
 mod login;
 mod probe;
 mod provider;
+mod reply;
 mod runtime;
+mod steps;
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, CString, c_char};
@@ -103,9 +107,11 @@ pub extern "C" fn bddkit_manifest() -> *mut c_char {
 }
 
 /// The index of a step is its identity, so the array grows by appending.
+/// `steps::spec_json` and `steps::route` are kept in that one file so the
+/// array and the dispatch `match` cannot drift apart.
 #[unsafe(no_mangle)]
 pub extern "C" fn bddkit_list_steps() -> *mut c_char {
-    guard("envelope", || "[]".to_string())
+    guard("envelope", || steps::spec_json().to_string())
 }
 
 /// Every provider at least one declared instance named, across every call to
@@ -203,14 +209,17 @@ pub extern "C" fn bddkit_validate_step(index: u32, request: *const c_char) -> *m
 
 /// A handle is an index into this table, never a pointer. It carries the
 /// instance's name and provider so dispatch can name them in a layer-2
-/// refusal without a separate lookup, and the login session that owns the
-/// token this handle logged in with.
+/// refusal without a separate lookup, the login session that owns the token
+/// this handle logged in with, and the KV mount cache: `Arc` so every clone
+/// `bddkit_dispatch` makes out of `HANDLES` shares the one table instead of
+/// each starting empty.
 #[derive(Clone)]
 struct Handle {
     instance: String,
     session: Arc<Session>,
     http: reqwest::Client,
     cfg: VaultConfig,
+    mounts: Arc<kv::MountCache>,
 }
 
 static HANDLES: LazyLock<Mutex<HashMap<u64, Handle>>> = LazyLock::new(Mutex::default);
@@ -252,6 +261,7 @@ fn init(request: &str) -> String {
             session: Arc::new(session),
             http,
             cfg,
+            mounts: Arc::new(kv::MountCache::new()),
         },
     );
     json!({"ok": true, "handle": handle}).to_string()
@@ -270,7 +280,7 @@ pub extern "C" fn bddkit_dispatch(
 ) -> *mut c_char {
     guard("dispatch", move || {
         // Decoded inside the guard, like every request.
-        let _ = input(request);
+        let raw = input(request);
         let Some(h) = handles().get(&handle).cloned() else {
             return r#"{"status":"fatal","error":"unknown handle"}"#.to_string();
         };
@@ -280,7 +290,22 @@ pub extern "C" fn bddkit_dispatch(
         if let Err(error) = provider::check_dispatch_with(step_index, &h.instance, adapter) {
             return json!({"status": "fatal", "error": error, "class": "input"}).to_string();
         }
-        json!({"status": "fatal", "error": format!("unknown step {step_index}")}).to_string()
+        let value: Value = match serde_json::from_str(&raw) {
+            Ok(v) => v,
+            Err(error) => {
+                return json!({"status": "fatal", "error": format!("malformed request: {error}")})
+                    .to_string();
+            }
+        };
+        let request = steps::Request::parse(&value);
+        let kv_ctx = kv::Ctx {
+            cfg: &h.cfg,
+            http: &h.http,
+            session: &h.session,
+            clock: &SystemClock,
+            mounts: &h.mounts,
+        };
+        steps::route(&kv_ctx, step_index, &request)
     })
 }
 

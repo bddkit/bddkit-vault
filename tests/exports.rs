@@ -40,7 +40,15 @@ fn the_manifest_is_what_the_host_loads() {
             && ["string", "boolean", "number", "nonscalar"].contains(&f["type"].as_str().unwrap())),
         "the host refuses a non-string example and a type outside its four"
     );
-    assert_eq!(call(bddkit_list_steps()), json!([]));
+    let steps = call(bddkit_list_steps());
+    let steps = steps.as_array().expect("an array");
+    assert_eq!(steps.len(), 14, "{steps:?}");
+    assert!(
+        steps
+            .iter()
+            .all(|s| s["expression"].is_string() && s["group"] == "vault"),
+        "{steps:?}"
+    );
 }
 
 fn token_instance_request(address: &str) -> std::ffi::CString {
@@ -67,6 +75,28 @@ fn an_instance_gets_a_distinct_handle_that_drops_once() {
         0,
         "method: token is never revoked"
     );
+}
+
+#[test]
+fn a_kv_write_and_read_dispatch_through_the_real_exports() {
+    let (address, _revokes) = common::spawn_vault_stub();
+    let request = token_instance_request(&address);
+    let handle = call(bddkit_init_instance(request.as_ptr()))["handle"]
+        .as_u64()
+        .expect("handle");
+
+    let write = cstr(
+        r#"{"args":["secret/app/webhook"],"docstring":null,"table":[["field","value"],["a","1"]],"artifacts_dir":"/tmp","workspace_dir":"/tmp","debug":false,"options":{},"evidence":false,"vars":{},"instance":"a","attempt":1,"source_dir":"/x"}"#,
+    );
+    let reply = call(bddkit_dispatch(handle, 0, write.as_ptr()));
+    assert_eq!(reply["status"], "passed", "{reply}");
+
+    let read = cstr(
+        r#"{"args":["secret/app/webhook","out"],"docstring":null,"table":null,"artifacts_dir":"/tmp","workspace_dir":"/tmp","debug":false,"options":{},"evidence":false,"vars":{},"instance":"a","attempt":1,"source_dir":"/x"}"#,
+    );
+    let reply = call(bddkit_dispatch(handle, 5, read.as_ptr()));
+    assert_eq!(reply["status"], "passed", "{reply}");
+    assert_eq!(reply["vars"]["out"], r#"{"a":"1"}"#, "{reply}");
 }
 
 fn approle_instance_request(address: &str) -> std::ffi::CString {

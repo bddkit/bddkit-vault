@@ -20,7 +20,7 @@ The authoring contract is `docs/plugin-authoring.md` in the `bddkit/bddkit` repo
 
 ## Layout
 
-`src/lib.rs` exports, manifest, guard, handle table · `src/config.rs` the instance config's keys and shape validation · `src/provider.rs` the `vault`/`openbao` adapter trait and the two-layer unsupported-step check · `src/login.rs` the token's life for one run: login, lazy renewal, 403 handling, revoke, all single-flight under one mutex · `src/clock.rs` the injectable clock `login.rs` reads · `src/runtime.rs` the one tokio runtime a synchronous FFI export drives · `tests/exports.rs` the exports in-process · `tests/host.rs` the real `bddkit` binary and this crate's `cdylib` · `tests/common/` what they share, including the in-process Vault stub.
+`src/lib.rs` exports, manifest, guard, handle table · `src/config.rs` the instance config's keys and shape validation · `src/provider.rs` the `vault`/`openbao` adapter trait and the two-layer unsupported-step check · `src/login.rs` the token's life for one run: login, lazy renewal, 403 handling, revoke, all single-flight under one mutex · `src/kv.rs` the KV preflight (mount + version, cached per mount) and the raw KV requests · `src/steps.rs` the KV step list and one function per step, dispatched by index · `src/reply.rs` every dispatch reply (`passed`/`not_yet`/`fatal`, `class`, `scan`, the diagnostic spill to a file) · `src/clock.rs` the injectable clock `login.rs` reads · `src/runtime.rs` the one tokio runtime a synchronous FFI export drives · `tests/exports.rs` the exports in-process · `tests/host.rs` the real `bddkit` binary and this crate's `cdylib` · `tests/common/` what they share, including the in-process Vault stub (`kv_stub` inside it for the KV v2 mount).
 
 ## Dev workflow
 

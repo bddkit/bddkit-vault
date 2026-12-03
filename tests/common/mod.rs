@@ -146,16 +146,79 @@ pub fn cstr(text: &str) -> CString {
 /// tell apart, and the only one a per-request body value can select.
 pub const SEALED_ROLE_ID: &str = "sealed-role-0001";
 
+type KvStore =
+    std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, serde_json::Value>>>;
+
+/// A single KV v2 mount `secret/` (one version, no patch/delete) is enough
+/// to prove a KV step dispatches end to end through the real exports.
+mod kv_stub {
+    use axum::extract::{Path, State};
+    use axum::http::StatusCode;
+    use axum::routing::get;
+    use axum::{Json, Router};
+    use serde_json::{Value, json};
+    use std::sync::PoisonError;
+
+    use super::KvStore;
+
+    async fn mounts(Path(_path): Path<String>) -> Json<Value> {
+        Json(json!({"data": {"path": "secret/", "options": {"version": "2"}}}))
+    }
+
+    async fn write_kv(
+        Path(rest): Path<String>,
+        State(store): State<KvStore>,
+        Json(body): Json<Value>,
+    ) -> Json<Value> {
+        store
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(rest, body["data"].clone());
+        Json(json!({"data": {"version": 1}}))
+    }
+
+    async fn read_kv(
+        Path(rest): Path<String>,
+        State(store): State<KvStore>,
+    ) -> (StatusCode, Json<Value>) {
+        match store
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(&rest)
+        {
+            Some(data) => (
+                StatusCode::OK,
+                Json(json!({"data": {"data": data, "metadata": {"version": 1}}})),
+            ),
+            None => (
+                StatusCode::NOT_FOUND,
+                Json(json!({"errors": ["no such secret"]})),
+            ),
+        }
+    }
+
+    pub fn routes() -> Router<()> {
+        let store: KvStore = KvStore::default();
+        Router::new()
+            .route("/v1/sys/internal/ui/mounts/{*path}", get(mounts))
+            .route(
+                "/v1/secret/data/{*rest}",
+                get(read_kv).post(write_kv).with_state(store),
+            )
+    }
+}
+
 /// A minimal Vault server: `lookup-self` accepts `dev-only-token`,
 /// `auth/approle/login` accepts `role_id`/`secret_id` `r`/`s`, any other
 /// pair is a 400 that echoes the `role_id` it was given (never the
 /// `secret_id`, so `a_refused_eager_login_answers_ok_false_with_vaults_own_error`
-/// stays about that), and `revoke-self` answers 204 and counts the call
-/// (the returned `Arc`), so a caller can prove revoke-on-drop actually
-/// happened rather than just that the exit code stayed 0. Runs on its own
-/// thread for the life of the test process, so a real `bddkit_init_instance`
-/// (and, for the host subprocess tests, a real `bddkit run`) has something
-/// to log in against.
+/// stays about that), a sealed `role_id` (`SEALED_ROLE_ID`) a 503,
+/// `revoke-self` answers 204 and counts the call (the returned `Arc`), so a
+/// caller can prove revoke-on-drop actually happened rather than just that
+/// the exit code stayed 0, `sys/health` for `doctor --live`'s version/sealed
+/// check, and `kv_stub`'s KV v2 mount. Runs on its own thread for the life
+/// of the test process, so a real `bddkit_init_instance` (and, for the host
+/// subprocess tests, a real `bddkit run`) has something to log in against.
 pub fn spawn_vault_stub() -> (String, std::sync::Arc<std::sync::atomic::AtomicU32>) {
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode};
@@ -226,7 +289,8 @@ pub fn spawn_vault_stub() -> (String, std::sync::Arc<std::sync::atomic::AtomicU3
             "/v1/auth/token/revoke-self",
             post(revoke).with_state(Arc::clone(&revokes)),
         )
-        .route("/v1/sys/health", get(health));
+        .route("/v1/sys/health", get(health))
+        .merge(kv_stub::routes());
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
