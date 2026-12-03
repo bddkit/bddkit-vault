@@ -2,23 +2,30 @@
 //! OpenBao. Written against docs/plugin-authoring.md; it must never need the
 //! host's source.
 //!
-//! This is the skeleton: the exports, the manifest and the panic guard. There
-//! is no step yet, and the plugin holds no scenario state, so it exports none
-//! of `bddkit_reset_scenario`, `bddkit_select_instance` and
-//! `bddkit_failure_context`: the host refuses a `shared` plugin that does when
-//! the run has more than one worker.
+//! There is no step yet (#7 KV, phase 2 transit), so `bddkit_dispatch` always
+//! answers "unknown step"; `init` and `drop` already do real work, the
+//! token's login lifecycle (`login.rs`). The plugin holds no scenario state,
+//! so it exports none of `bddkit_reset_scenario`, `bddkit_select_instance`
+//! and `bddkit_failure_context`: the host refuses a `shared` plugin that
+//! does when the run has more than one worker.
 
+mod clock;
 mod config;
+mod login;
 mod provider;
+mod runtime;
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, CString, c_char};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard, PoisonError};
 
 use serde_json::{Value, json};
 
+use clock::SystemClock;
+use config::VaultConfig;
+use login::Session;
 use provider::Provider;
 
 /// The plugin ABI this library is built for.
@@ -170,19 +177,29 @@ pub extern "C" fn bddkit_validate_step(index: u32, request: *const c_char) -> *m
     })
 }
 
-/// A handle is an index into this table, never a pointer; it carries the
+/// A handle is an index into this table, never a pointer. It carries the
 /// instance's name and provider so dispatch can name them in a layer-2
-/// refusal without a separate lookup.
-static HANDLES: LazyLock<Mutex<HashMap<u64, (String, Provider)>>> = LazyLock::new(Mutex::default);
+/// refusal without a separate lookup, and the login session that owns the
+/// token this handle logged in with.
+#[derive(Clone)]
+struct Handle {
+    instance: String,
+    session: Arc<Session>,
+    http: reqwest::Client,
+    cfg: VaultConfig,
+}
+
+static HANDLES: LazyLock<Mutex<HashMap<u64, Handle>>> = LazyLock::new(Mutex::default);
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 
 /// Nothing can panic under this lock (a lookup, an insert, a remove), and
 /// the table holds no half-updated state if it ever did.
-fn handles() -> MutexGuard<'static, HashMap<u64, (String, Provider)>> {
+fn handles() -> MutexGuard<'static, HashMap<u64, Handle>> {
     HANDLES.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Opens no connection yet: the login arrives with the login task (#5). The
+/// The eager login (manifest `eager_init`): the method-specific login, then
+/// `auth/token/lookup-self`, which is what `login::Session::init` does. The
 /// config is parsed again here, exactly as `validate_config` already
 /// checked it, so the handle always carries a real provider.
 fn init(request: &str) -> String {
@@ -195,8 +212,24 @@ fn init(request: &str) -> String {
         Ok(cfg) => cfg,
         Err(error) => return err(&error),
     };
+    let http = match login::build_client(&cfg) {
+        Ok(http) => http,
+        Err(error) => return err(&error),
+    };
+    let session = Session::new();
+    if let Err(error) = session.init(&cfg, &http, &SystemClock) {
+        return err(&error);
+    }
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
-    handles().insert(handle, (instance, cfg.provider));
+    handles().insert(
+        handle,
+        Handle {
+            instance,
+            session: Arc::new(session),
+            http,
+            cfg,
+        },
+    );
     json!({"ok": true, "handle": handle}).to_string()
 }
 
@@ -214,26 +247,32 @@ pub extern "C" fn bddkit_dispatch(
     guard("dispatch", move || {
         // Decoded inside the guard, like every request.
         let _ = input(request);
-        let Some((instance, provider)) = handles().get(&handle).cloned() else {
+        let Some(h) = handles().get(&handle).cloned() else {
             return r#"{"status":"fatal","error":"unknown handle"}"#.to_string();
         };
         // Layer 2: the selected instance's own provider does not support
         // this step.
-        let adapter = provider::adapter(provider);
-        if let Err(error) = provider::check_dispatch_with(step_index, &instance, adapter) {
+        let adapter = provider::adapter(h.cfg.provider);
+        if let Err(error) = provider::check_dispatch_with(step_index, &h.instance, adapter) {
             return json!({"status": "fatal", "error": error, "class": "input"}).to_string();
         }
         json!({"status": "fatal", "error": format!("unknown step {step_index}")}).to_string()
     })
 }
 
+/// Revokes the token this handle's session logged in with (never one given
+/// by `method: token`). A failed revoke is reported with `err`, which the
+/// host prints as a warning without changing the exit code; the handle is
+/// removed either way, since it is going away regardless.
 #[unsafe(no_mangle)]
 pub extern "C" fn bddkit_drop_instance(handle: u64) -> *mut c_char {
     guard("envelope", move || {
-        if handles().remove(&handle).is_some() {
-            ok()
-        } else {
-            err("unknown handle")
+        let Some(h) = handles().remove(&handle) else {
+            return err("unknown handle");
+        };
+        match h.session.revoke(&h.cfg, &h.http) {
+            Ok(()) => ok(),
+            Err(error) => err(&error),
         }
     })
 }

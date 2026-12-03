@@ -21,7 +21,15 @@ exclude = ["/.github", "/.idea"]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
+reqwest = "0.13"
 serde_json = "1.0"
+tokio = { version = "1.53", features = ["rt-multi-thread"] }
+
+[dev-dependencies]
+# No tokio entry of its own: the [dependencies] one already gives
+# rt-multi-thread, and axum pulls in the rest (net, …) that the test stubs
+# need; feature unification covers both.
+axum = "0.8"
 
 [lints.clippy]
 pedantic = { level = "warn", priority = -1 }

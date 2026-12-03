@@ -138,7 +138,7 @@ const FIELDS: &[Field] = &[
         "tls_server_name",
         "string",
         false,
-        "the name the server certificate is checked against",
+        "not supported yet: reqwest has no SNI/certificate-name override independent of the connection address; setting this key is refused",
         "vault.example.com",
     ),
     field(
@@ -211,10 +211,6 @@ const KUBERNETES_SERVICE_ACCOUNT_TOKEN: &str =
 
 /// A `resources.vault.<instance>` body, parsed and checked without a
 /// network. Everything a later step or the login (#5) needs lives here.
-#[expect(
-    dead_code,
-    reason = "namespace, auth_mount, the TLS and jwt_file keys and transit_mount are read by the login (#5), the KV preflight (#7) and transit (phase 2), not by this issue"
-)]
 #[derive(Debug, Clone)]
 pub struct VaultConfig {
     pub address: String,
@@ -231,8 +227,19 @@ pub struct VaultConfig {
     pub tls_ca: Option<String>,
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
+    #[expect(
+        dead_code,
+        reason = "not wired by the login (#5): reqwest has no direct knob for an SNI/certificate-name override independent of the connection address; deferred"
+    )]
     pub tls_server_name: Option<String>,
     pub timeout_secs: f64,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "read by the transit steps, phase 2, not by this issue"
+        )
+    )]
     pub transit_mount: String,
 }
 
@@ -389,6 +396,9 @@ impl VaultConfig {
 
         if raw.address.as_deref().is_none_or(str::is_empty) {
             return Err("address: required".to_string());
+        }
+        if raw.tls_server_name.is_some() {
+            return Err("tls_server_name: not supported yet".to_string());
         }
         let provider = match &raw.provider {
             None => Provider::Vault,
@@ -644,6 +654,18 @@ mod tests {
         assert_eq!(
             VaultConfig::parse(&body).unwrap_err(),
             "role: required for method kubernetes"
+        );
+    }
+
+    #[test]
+    fn tls_server_name_is_refused_not_silently_ignored() {
+        let mut body = token_config();
+        body.as_object_mut()
+            .expect("object")
+            .insert("tls_server_name".to_string(), json!("vault.example.com"));
+        assert_eq!(
+            VaultConfig::parse(&body).unwrap_err(),
+            "tls_server_name: not supported yet"
         );
     }
 
