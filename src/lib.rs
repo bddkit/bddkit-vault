@@ -4,14 +4,16 @@
 //!
 //! There is no step yet (#7 KV, phase 2 transit), so `bddkit_dispatch` always
 //! answers "unknown step"; `init` and `drop` already do real work, the
-//! token's login lifecycle (`login.rs`). The plugin holds no scenario state,
-//! so it exports none of `bddkit_reset_scenario`, `bddkit_select_instance`
-//! and `bddkit_failure_context`: the host refuses a `shared` plugin that
-//! does when the run has more than one worker.
+//! token's login lifecycle (`login.rs`). `bddkit_probe_config` (`probe.rs`)
+//! is the live, stateless check behind `bddkit doctor --live`. The plugin
+//! holds no scenario state, so it exports none of `bddkit_reset_scenario`,
+//! `bddkit_select_instance` and `bddkit_failure_context`: the host refuses a
+//! `shared` plugin that does when the run has more than one worker.
 
 mod clock;
 mod config;
 mod login;
+mod probe;
 mod provider;
 mod runtime;
 
@@ -156,6 +158,28 @@ fn validate(request: &str) -> String {
 #[unsafe(no_mangle)]
 pub extern "C" fn bddkit_validate_config(request: *const c_char) -> *mut c_char {
     guard("envelope", move || validate(&input(request)))
+}
+
+/// The live counterpart of `validate`: stateless, no handle, allowed to open
+/// a connection. Called by `doctor --live` (once per declared instance) and
+/// by `resource add` (which prints the probe's own detail); never during a
+/// run. `secrets` is read from the raw config exactly as `validate` does, so an
+/// `ok` and a refused probe mask the same values the same way.
+fn probe(request: &str) -> String {
+    let value: Value = match serde_json::from_str(request) {
+        Ok(v) => v,
+        Err(error) => return err(&format!("malformed request: {error}")),
+    };
+    let secrets = config::raw_secrets(&value["config"]);
+    match probe::probe(&value) {
+        Ok(detail) => json!({"ok": true, "detail": detail, "secrets": secrets}).to_string(),
+        Err(error) => json!({"ok": false, "error": error, "secrets": secrets}).to_string(),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn bddkit_probe_config(request: *const c_char) -> *mut c_char {
+    guard("envelope", move || probe(&input(request)))
 }
 
 /// Layer 1: a step no declared provider supports is rejected before the run.

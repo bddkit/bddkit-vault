@@ -203,7 +203,7 @@ fn renew_or_relogin(
     fresh_login(cfg, http, clock)
 }
 
-fn url(cfg: &VaultConfig, path: &str) -> String {
+pub(crate) fn url(cfg: &VaultConfig, path: &str) -> String {
     format!("{}/v1/{path}", cfg.address.trim_end_matches('/'))
 }
 
@@ -211,10 +211,11 @@ fn url(cfg: &VaultConfig, path: &str) -> String {
 /// answered (as opposed to a connection error, a timeout, or a malformed
 /// body). `on_forbidden` is the one caller that reads `status`: it needs to
 /// tell "the token is dead" (401/403) from any other failure, which is not
-/// safe to treat as a dead token.
-struct RequestError {
-    status: Option<reqwest::StatusCode>,
-    message: String,
+/// safe to treat as a dead token. `probe.rs` reads both fields to tell its
+/// four live-check failures apart.
+pub(crate) struct RequestError {
+    pub(crate) status: Option<reqwest::StatusCode>,
+    pub(crate) message: String,
 }
 
 impl From<RequestError> for String {
@@ -232,9 +233,57 @@ impl From<String> for RequestError {
     }
 }
 
+/// Whether this failure, or anything behind it, carries a `rustls::Error`.
+/// Never by matching text in the error's `Display`, which also contains the
+/// URL — a server whose hostname happens to say "tls" would misfire a text
+/// match. Two different chains both lead down from a connect-time failure:
+/// the ordinary `source()` chain, and — because reqwest wraps a TLS failure
+/// in a plain `io::Error` (kind `Other`) whose own `source()` is empty — the
+/// `get_ref()` of that `io::Error`, which is itself another `io::Error` the
+/// handshake failed with. This walks both, so it is correct to call on
+/// either kind of node without knowing in advance which one it is looking at.
+fn carries_tls_error(error: &(dyn std::error::Error + 'static)) -> bool {
+    error.downcast_ref::<rustls::Error>().is_some()
+        || error
+            .downcast_ref::<std::io::Error>()
+            .and_then(std::io::Error::get_ref)
+            .is_some_and(|inner| carries_tls_error(inner))
+        || error.source().is_some_and(carries_tls_error)
+}
+
+/// The last, most specific error in the chain — "Connection refused (os
+/// error 111)", "received corrupt message of type InvalidContentType" —
+/// rather than reqwest's own top-level `Display`, which only ever says
+/// "error sending request for url (...)" and would otherwise be the whole
+/// of what `plugin-authoring.md` calls "the entire value of this call".
+fn deepest_cause(error: &(dyn std::error::Error + 'static)) -> String {
+    let mut current = error;
+    while let Some(next) = current.source() {
+        current = next;
+    }
+    current.to_string()
+}
+
+/// Told apart by the failed request's own error type, not by its wording:
+/// "no connection" (refused, unreachable, DNS, timeout, …) from "a TLS
+/// error" (a certificate or handshake problem). Used for every connect-time
+/// failure, in the ordinary login path and in `probe.rs`'s live check alike.
+pub(crate) fn classify_connect_error(
+    method: &reqwest::Method,
+    url: &str,
+    error: &reqwest::Error,
+) -> String {
+    let cause = deepest_cause(error);
+    if std::error::Error::source(error).is_some_and(carries_tls_error) {
+        format!("{method} {url}: a TLS error: {cause}")
+    } else {
+        format!("{method} {url}: no connection: {cause}")
+    }
+}
+
 /// One request, with the namespace header on every call as the config
 /// requires, and the token header when there is one to send.
-async fn request_json(
+pub(crate) async fn request_json(
     http: &reqwest::Client,
     method: reqwest::Method,
     url: String,
@@ -261,7 +310,7 @@ async fn request_json(
     let response = request
         .send()
         .await
-        .map_err(|error| no_status(format!("{method} {url}: {error}")))?;
+        .map_err(|error| no_status(classify_connect_error(&method, &url, &error)))?;
     let status = response.status();
     let text = response.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -359,7 +408,7 @@ fn revoke_self(http: &reqwest::Client, cfg: &VaultConfig, token: &str) -> Result
 /// The body of `POST auth/<mount>/login` for every method but `token`,
 /// which has no login of its own. `jwt_file` is read here, fresh on every
 /// call, because a kubernetes service-account token rotates.
-fn login_body(cfg: &VaultConfig) -> Result<Value, String> {
+pub(crate) fn login_body(cfg: &VaultConfig) -> Result<Value, String> {
     match cfg.method {
         Method::Token => Err("method token has no login".to_string()),
         Method::Approle => Ok(json!({ "role_id": cfg.role_id, "secret_id": cfg.secret_id })),

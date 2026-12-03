@@ -24,6 +24,14 @@ crate-type = ["cdylib", "rlib"]
 reqwest = "0.13"
 serde_json = "1.0"
 tokio = { version = "1.53", features = ["rt-multi-thread"] }
+# Already pulled transitively by reqwest's rustls backend; declared directly
+# so the probe can tell a TLS failure from a plain connection failure by the
+# error's own type (`rustls::Error`), never by matching text.
+# `default-features = false`: only the type is needed for `downcast_ref`
+# (reqwest already enables `std` on it); the crate's own defaults
+# (`prefer-post-quantum`, `logging`) must not shift this plugin's real
+# requests just because `rustls` became a direct dependency.
+rustls = { version = "0.23", default-features = false }
 
 [dev-dependencies]
 # No tokio entry of its own: the [dependencies] one already gives

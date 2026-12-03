@@ -43,6 +43,10 @@ impl Provider {
 pub trait Adapter: Send + Sync {
     fn provider(&self) -> Provider;
 
+    /// The server's product name, first word of the live `detail` text
+    /// `bddkit_probe_config` reports: "Vault" or "OpenBao".
+    fn server_name(&self) -> &'static str;
+
     /// One line for the config's `detail`, shown in `bddkit doctor`.
     fn detail(&self, config: &VaultConfig) -> String {
         format!(
@@ -68,11 +72,19 @@ impl Adapter for VaultAdapter {
     fn provider(&self) -> Provider {
         Provider::Vault
     }
+
+    fn server_name(&self) -> &'static str {
+        "Vault"
+    }
 }
 
 impl Adapter for OpenBaoAdapter {
     fn provider(&self) -> Provider {
         Provider::OpenBao
+    }
+
+    fn server_name(&self) -> &'static str {
+        "OpenBao"
     }
 }
 
@@ -130,6 +142,10 @@ mod tests {
 
     struct Fake(Provider, &'static [u32]);
     impl Adapter for Fake {
+        fn server_name(&self) -> &'static str {
+            "Fake"
+        }
+
         fn provider(&self) -> Provider {
             self.0
         }

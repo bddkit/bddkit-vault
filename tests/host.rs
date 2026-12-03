@@ -9,11 +9,13 @@
 
 mod common;
 
-use common::{bddkit, combined, project};
+use common::{SEALED_ROLE_ID, bddkit, combined, project};
+use serde_json::Value;
 
-/// `doctor` never calls `bddkit_init_instance` (eager or not): it is a
-/// static check, so this address is never dialed and `main` need not even
-/// resolve.
+/// A plain `doctor` never calls `bddkit_init_instance` (eager or not): it is
+/// a static check, so this address need not even resolve there. `doctor
+/// --live` is a different story — it calls `bddkit_probe_config`, which
+/// does dial this one, and is expected to fail doing so.
 const MAIN_DOCTOR: &str = "    main:\n      address: \"http://127.0.0.1:1\"\n      method: token\n      token: dev-only-token\n";
 
 /// `run` DOES call it, through the manifest's `eager_init`, so this one
@@ -37,6 +39,153 @@ fn doctor_loads_the_library_and_lists_the_instance() {
     let text = combined(&out);
     assert_eq!(out.status.code(), Some(0), "{text}");
     assert!(text.contains("vault main"), "{text}");
+}
+
+/// `doctor --live` goes through the real binary end to end: it must call
+/// `bddkit_probe_config` (never `bddkit_init_instance`, so the revoke count
+/// proves the probe's own revoke ran, not the eager-login one) and report
+/// the instance as reachable with the server's detail text.
+#[test]
+fn doctor_live_probes_the_instance_and_leaves_no_token_behind() {
+    let bin = require_bddkit!();
+    let (address, revokes) = common::spawn_vault_stub();
+    let cfg = project("doctor-live", &main_run(&address));
+    let out = bddkit(&bin, &["doctor", "--config", path(&cfg), "--live"]);
+    let text = combined(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(text.contains("Vault 2.2.2"), "{text}");
+    assert_eq!(
+        revokes.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "the probe's own token must be revoked"
+    );
+}
+
+/// The four live-check failures all reach `doctor --live` through the same
+/// path; this pins the one a real misconfigured address gives, as a
+/// regression for the host wiring (the error classes themselves are
+/// `probe.rs`'s own unit tests).
+#[test]
+fn doctor_live_reports_no_connection_by_name() {
+    let bin = require_bddkit!();
+    let cfg = project("doctor-live-dead", MAIN_DOCTOR);
+    let out = bddkit(&bin, &["doctor", "--config", path(&cfg), "--live"]);
+    let text = combined(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(text.contains("main"), "{text}");
+    assert!(text.contains("no connection"), "{text}");
+}
+
+/// Like `project`, but with `default_vault` set: four declared instances
+/// have no default of their own to infer, and the host refuses that at the
+/// `plugins` stage before `vault`'s own checks are even reached.
+fn four_instance_project(section: &str) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("bddkit-vault-live-four-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("features")).expect("mkdir");
+    std::fs::write(
+        dir.join("features/only.feature"),
+        "Feature: only\n  Scenario: one\n    Given set variable \"x\" to \"1\"\n",
+    )
+    .expect("feature");
+    let config = dir.join("cfg.yaml");
+    std::fs::write(
+        &config,
+        format!(
+            "default_vault: dead\npaths: [{}]\nresources:\n  vault:\n{section}",
+            dir.join("features")
+                .display()
+                .to_string()
+                .replace('\\', "/")
+        ),
+    )
+    .expect("config");
+    config
+}
+
+/// The issue's own acceptance line: "each of the four errors is told
+/// apart, with the server's message after the host's masking". One
+/// config, four instances, one real binary, one `--live --json` run — the
+/// four classes the stub can actually produce, each checked against the
+/// `detail` the host prints for it, and the `rejected` instance's
+/// `role_id` (a recorded secret, `config::raw_secrets`) proven masked.
+#[test]
+fn doctor_live_tells_the_four_failures_apart_with_the_servers_message_masked() {
+    let bin = require_bddkit!();
+    let (address, _revokes) = common::spawn_vault_stub();
+    let https = address.replacen("http://", "https://", 1);
+    let section = [
+        "    dead:".to_string(),
+        "      address: \"http://127.0.0.1:1\"".to_string(),
+        "      method: token".to_string(),
+        "      token: dev-only-token".to_string(),
+        "    tls:".to_string(),
+        format!("      address: \"{https}\""),
+        "      method: token".to_string(),
+        "      token: dev-only-token".to_string(),
+        "    sealed:".to_string(),
+        format!("      address: \"{address}\""),
+        "      method: approle".to_string(),
+        format!("      role_id: \"{SEALED_ROLE_ID}\""),
+        "      secret_id: s".to_string(),
+        "    rejected:".to_string(),
+        format!("      address: \"{address}\""),
+        "      method: approle".to_string(),
+        "      role_id: role-id-0001".to_string(),
+        "      secret_id: not-the-real-one".to_string(),
+        String::new(),
+    ]
+    .join("\n");
+    let cfg = four_instance_project(&section);
+    let out = bddkit(
+        &bin,
+        &["doctor", "--config", path(&cfg), "--live", "--json"],
+    );
+    let text = combined(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    let report: Value = serde_json::from_str(&String::from_utf8_lossy(&out.stdout))
+        .unwrap_or_else(|e| panic!("--json emits JSON only ({e}): {text}"));
+    let checks = report["checks"].as_array().expect("checks is an array");
+    let detail_of = |target: &str| {
+        checks
+            .iter()
+            .find(|c| c["stage"] == "vault" && c["target"] == target && c["probe"] == true)
+            .unwrap_or_else(|| panic!("no live check for {target}: {text}"))["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string()
+    };
+
+    let dead = detail_of("dead");
+    assert!(dead.contains("no connection"), "{dead}");
+
+    let tls = detail_of("tls");
+    assert!(tls.contains("a TLS error"), "{tls}");
+
+    let sealed = detail_of("sealed");
+    assert!(sealed.contains("sealed"), "{sealed}");
+    assert!(
+        sealed.contains("Vault is sealed"),
+        "the server's own message: {sealed}"
+    );
+
+    let rejected = detail_of("rejected");
+    assert!(rejected.contains("the login was rejected"), "{rejected}");
+    assert!(
+        rejected.contains("invalid role ID"),
+        "the server's own message: {rejected}"
+    );
+    assert!(
+        rejected.contains("***"),
+        "role_id is a recorded secret and must be masked: {rejected}"
+    );
+    assert!(
+        !rejected.contains("role-id-0001"),
+        "the raw role_id must never appear once masked: {rejected}"
+    );
+    assert!(
+        !text.contains("role-id-0001"),
+        "nor anywhere else in the report: {text}"
+    );
 }
 
 #[test]

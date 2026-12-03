@@ -141,13 +141,21 @@ pub fn cstr(text: &str) -> CString {
     CString::new(text).expect("no NUL")
 }
 
+/// A sentinel `role_id` the login stub answers 503 "sealed" for, regardless
+/// of `secret_id` — one of the four live-check classes `doctor --live` must
+/// tell apart, and the only one a per-request body value can select.
+pub const SEALED_ROLE_ID: &str = "sealed-role-0001";
+
 /// A minimal Vault server: `lookup-self` accepts `dev-only-token`,
-/// `auth/approle/login` accepts `role_id`/`secret_id` `r`/`s`, and
-/// `revoke-self` answers 204 and counts the call (the returned `Arc`), so a
-/// caller can prove revoke-on-drop actually happened rather than just that
-/// the exit code stayed 0. Runs on its own thread for the life of the test
-/// process, so a real `bddkit_init_instance` (and, for the host subprocess
-/// tests, a real `bddkit run`) has something to log in against.
+/// `auth/approle/login` accepts `role_id`/`secret_id` `r`/`s`, any other
+/// pair is a 400 that echoes the `role_id` it was given (never the
+/// `secret_id`, so `a_refused_eager_login_answers_ok_false_with_vaults_own_error`
+/// stays about that), and `revoke-self` answers 204 and counts the call
+/// (the returned `Arc`), so a caller can prove revoke-on-drop actually
+/// happened rather than just that the exit code stayed 0. Runs on its own
+/// thread for the life of the test process, so a real `bddkit_init_instance`
+/// (and, for the host subprocess tests, a real `bddkit run`) has something
+/// to log in against.
 pub fn spawn_vault_stub() -> (String, std::sync::Arc<std::sync::atomic::AtomicU32>) {
     use axum::extract::State;
     use axum::http::{HeaderMap, StatusCode};
@@ -177,7 +185,14 @@ pub fn spawn_vault_stub() -> (String, std::sync::Arc<std::sync::atomic::AtomicU3
 
     async fn login(body: String) -> (StatusCode, Json<Value>) {
         let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-        if parsed["role_id"] == "r" && parsed["secret_id"] == "s" {
+        let role_id = parsed["role_id"].as_str().unwrap_or_default();
+        if role_id == SEALED_ROLE_ID {
+            return (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(json!({"errors": ["Vault is sealed"]})),
+            );
+        }
+        if role_id == "r" && parsed["secret_id"] == "s" {
             (
                 StatusCode::OK,
                 Json(json!({"auth": {
@@ -189,7 +204,7 @@ pub fn spawn_vault_stub() -> (String, std::sync::Arc<std::sync::atomic::AtomicU3
         } else {
             (
                 StatusCode::BAD_REQUEST,
-                Json(json!({"errors": ["invalid role or secret ID"]})),
+                Json(json!({"errors": [format!("invalid role ID \"{role_id}\"")]})),
             )
         }
     }
@@ -199,6 +214,10 @@ pub fn spawn_vault_stub() -> (String, std::sync::Arc<std::sync::atomic::AtomicU3
         StatusCode::NO_CONTENT
     }
 
+    async fn health() -> Json<Value> {
+        Json(json!({"version": "2.2.2", "sealed": false}))
+    }
+
     let revokes = Arc::new(AtomicU32::new(0));
     let app = Router::new()
         .route("/v1/auth/token/lookup-self", get(lookup))
@@ -206,7 +225,8 @@ pub fn spawn_vault_stub() -> (String, std::sync::Arc<std::sync::atomic::AtomicU3
         .route(
             "/v1/auth/token/revoke-self",
             post(revoke).with_state(Arc::clone(&revokes)),
-        );
+        )
+        .route("/v1/sys/health", get(health));
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
         let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
