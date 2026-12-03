@@ -95,7 +95,7 @@ fn a_refused_eager_login_answers_ok_false_with_vaults_own_error() {
     let reply = call(bddkit_init_instance(request.as_ptr()));
     assert_eq!(reply["ok"], false, "{reply}");
     let error = reply["error"].as_str().unwrap_or_default();
-    assert!(error.contains("invalid role or secret ID"), "{error}");
+    assert!(error.contains("invalid role ID \"r\""), "{error}");
     assert!(
         !error.contains("wrong"),
         "the secret_id itself must never be quoted: {error}"
@@ -142,6 +142,53 @@ fn validate_config_reports_the_secrets_and_the_detail_on_success() {
             .unwrap_or_default()
             .contains("token"),
         "{reply}"
+    );
+}
+
+#[test]
+fn probe_config_logs_in_and_reports_a_live_detail_leaving_no_token_behind() {
+    let (address, revokes) = common::spawn_vault_stub();
+    let request = cstr(&format!(
+        r#"{{"group":"vault","instance":"a","config":{{"address":"{address}","method":"approle","role_id":"r","secret_id":"s"}},"options":{{}}}}"#,
+    ));
+    let reply = call(bddkit_probe_config(request.as_ptr()));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .starts_with("Vault"),
+        "{reply}"
+    );
+    assert_eq!(
+        revokes.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "a successful probe must leave no live login token behind"
+    );
+}
+
+#[test]
+fn probe_config_masks_the_secret_id_even_on_a_refusal() {
+    let request = cstr(
+        r#"{"group":"vault","instance":"a","config":{"address":"http://127.0.0.1:1","method":"approle","role_id":"r","secret_id":"s3cr3t-value"},"options":{}}"#,
+    );
+    let reply = call(bddkit_probe_config(request.as_ptr()));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["secrets"], json!(["r", "s3cr3t-value"]));
+    let error = reply["error"].as_str().unwrap_or_default();
+    assert!(!error.contains("s3cr3t-value"), "{error}");
+}
+
+#[test]
+fn probe_config_for_method_token_never_revokes() {
+    let (address, revokes) = common::spawn_vault_stub();
+    let request = token_instance_request(&address);
+    let reply = call(bddkit_probe_config(request.as_ptr()));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(
+        revokes.load(std::sync::atomic::Ordering::SeqCst),
+        0,
+        "method: token is never revoked"
     );
 }
 
