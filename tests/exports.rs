@@ -43,9 +43,15 @@ fn the_manifest_is_what_the_host_loads() {
     assert_eq!(call(bddkit_list_steps()), json!([]));
 }
 
+fn token_instance_request() -> std::ffi::CString {
+    cstr(
+        r#"{"group":"vault","instance":"a","config":{"address":"http://127.0.0.1:8200","method":"token","token":"dev-only-token"},"options":{}}"#,
+    )
+}
+
 #[test]
 fn an_instance_gets_a_distinct_handle_that_drops_once() {
-    let request = cstr(r#"{"group":"vault","instance":"a","config":{},"options":{}}"#);
+    let request = token_instance_request();
     let first = call(bddkit_init_instance(request.as_ptr()));
     let second = call(bddkit_init_instance(request.as_ptr()));
     assert_eq!(first["ok"], true, "{first}");
@@ -55,6 +61,63 @@ fn an_instance_gets_a_distinct_handle_that_drops_once() {
     assert_eq!(call(bddkit_drop_instance(handle))["ok"], false);
     let step = call(bddkit_dispatch(handle, 0, request.as_ptr()));
     assert_eq!(step["status"], "fatal", "{step}");
+}
+
+#[test]
+fn init_instance_refuses_a_config_validate_config_would_refuse() {
+    let request = cstr(
+        r#"{"group":"vault","instance":"a","config":{"address":"http://127.0.0.1:8200","method":"token"},"options":{}}"#,
+    );
+    let reply = call(bddkit_init_instance(request.as_ptr()));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert!(
+        reply["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("token"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn validate_config_masks_the_token_even_on_a_refusal() {
+    let request = cstr(
+        r#"{"group":"vault","instance":"a","config":{"address":"http://127.0.0.1:8200","method":"token","token":"s3cr3t-value","bucket":"x"},"options":{}}"#,
+    );
+    let reply = call(bddkit_validate_config(request.as_ptr()));
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["secrets"], json!(["s3cr3t-value"]));
+}
+
+#[test]
+fn validate_config_reports_the_secrets_and_the_detail_on_success() {
+    let request = cstr(
+        r#"{"group":"vault","instance":"a","config":{"address":"http://127.0.0.1:8200","method":"token","token":"s3cr3t-value"},"options":{}}"#,
+    );
+    let reply = call(bddkit_validate_config(request.as_ptr()));
+    assert_eq!(reply["ok"], true, "{reply}");
+    assert_eq!(reply["secrets"], json!(["s3cr3t-value"]));
+    assert!(
+        reply["detail"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("token"),
+        "{reply}"
+    );
+}
+
+#[test]
+fn validate_step_accepts_every_step_once_a_provider_is_declared() {
+    let config_request = cstr(
+        r#"{"group":"vault","instance":"a","config":{"address":"http://127.0.0.1:8200","method":"token","token":"t"},"options":{}}"#,
+    );
+    assert_eq!(
+        call(bddkit_validate_config(config_request.as_ptr()))["ok"],
+        true
+    );
+    let step_request = cstr(r#"{"args":[],"docstring":null,"table":null,"source_dir":"/x"}"#);
+    let reply = call(bddkit_validate_step(0, step_request.as_ptr()));
+    assert_eq!(reply["ok"], true, "{reply}");
 }
 
 #[test]
