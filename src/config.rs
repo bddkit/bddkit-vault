@@ -138,7 +138,7 @@ const FIELDS: &[Field] = &[
         "tls_server_name",
         "string",
         false,
-        "not supported yet: reqwest has no SNI/certificate-name override independent of the connection address; setting this key is refused",
+        "the host name the server's certificate is verified against and sent as SNI, while address is still where the connection goes; needs an https address",
         "vault.example.com",
     ),
     field(
@@ -227,10 +227,6 @@ pub struct VaultConfig {
     pub tls_ca: Option<String>,
     pub tls_cert: Option<String>,
     pub tls_key: Option<String>,
-    #[expect(
-        dead_code,
-        reason = "not wired by the login (#5): reqwest has no direct knob for an SNI/certificate-name override independent of the connection address; deferred"
-    )]
     pub tls_server_name: Option<String>,
     pub timeout_secs: f64,
     #[cfg_attr(
@@ -387,7 +383,45 @@ fn check_files(method: Method, raw: &Raw) -> Result<Option<String>, String> {
     Ok(jwt_file)
 }
 
+/// What `tls_server_name` does to an `address`: the same URL with its host
+/// replaced by `name` (so TLS sends and verifies `name`), and the original
+/// host and port to connect to instead (see `login::build_client`).
+pub(crate) fn sni_override(
+    address: &str,
+    name: &str,
+) -> Result<(reqwest::Url, reqwest::Url), String> {
+    let bare = reqwest::Url::parse(&format!("https://{name}"))
+        .ok()
+        .filter(|u| {
+            u.host_str().is_some_and(|h| h.eq_ignore_ascii_case(name))
+                && u.port().is_none()
+                && u.path() == "/"
+                && u.domain().is_some()
+        });
+    if bare.is_none() {
+        return Err("tls_server_name: must be a bare host name".to_string());
+    }
+    let target = reqwest::Url::parse(address).map_err(|error| format!("address: {error}"))?;
+    if target.scheme() != "https" {
+        return Err("tls_server_name: needs an https address".to_string());
+    }
+    let mut named = target.clone();
+    named
+        .set_host(Some(name))
+        .map_err(|error| format!("tls_server_name: {error}"))?;
+    Ok((named, target))
+}
+
 impl VaultConfig {
+    /// The address requests are built on: `address`, its host swapped for
+    /// `tls_server_name` when that is set (validated by `parse`).
+    pub(crate) fn base_url(&self) -> String {
+        self.tls_server_name
+            .as_deref()
+            .and_then(|name| sni_override(&self.address, name).ok())
+            .map_or_else(|| self.address.clone(), |(named, _)| named.to_string())
+    }
+
     /// Shape only, no network and no read beyond `fs::exists` on the file
     /// keys. `value` is the instance's `config` object, as the host sends it
     /// to `bddkit_validate_config` and `bddkit_init_instance`.
@@ -397,8 +431,8 @@ impl VaultConfig {
         if raw.address.as_deref().is_none_or(str::is_empty) {
             return Err("address: required".to_string());
         }
-        if raw.tls_server_name.is_some() {
-            return Err("tls_server_name: not supported yet".to_string());
+        if let Some(name) = &raw.tls_server_name {
+            sni_override(raw.address.as_deref().unwrap_or_default(), name)?;
         }
         let provider = match &raw.provider {
             None => Provider::Vault,
@@ -658,15 +692,26 @@ mod tests {
     }
 
     #[test]
-    fn tls_server_name_is_refused_not_silently_ignored() {
-        let mut body = token_config();
-        body.as_object_mut()
-            .expect("object")
-            .insert("tls_server_name".to_string(), json!("vault.example.com"));
+    fn tls_server_name_needs_an_https_address_and_a_bare_name() {
+        let with = |address: &str, name: &str| {
+            let mut body = token_config();
+            body["address"] = json!(address);
+            body["tls_server_name"] = json!(name);
+            VaultConfig::parse(&body)
+        };
         assert_eq!(
-            VaultConfig::parse(&body).unwrap_err(),
-            "tls_server_name: not supported yet"
+            with("http://127.0.0.1:8200", "vault.example.com").unwrap_err(),
+            "tls_server_name: needs an https address"
         );
+        for bad in ["vault.example.com:8200", "a/b", "https://x", "10.0.0.9"] {
+            assert_eq!(
+                with("https://10.0.0.5:8200", bad).unwrap_err(),
+                "tls_server_name: must be a bare host name",
+                "{bad}"
+            );
+        }
+        let cfg = with("https://10.0.0.5:8200", "vault.example.com").expect("valid");
+        assert_eq!(cfg.base_url(), "https://vault.example.com:8200/");
     }
 
     #[test]

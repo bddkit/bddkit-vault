@@ -196,7 +196,7 @@ fn renew_or_relogin(
 /// `v1/<path>` under the instance's address; the KV preflight and the KV
 /// requests build on it too, so it is `pub(crate)` rather than duplicated.
 pub(crate) fn url(cfg: &VaultConfig, path: &str) -> String {
-    format!("{}/v1/{path}", cfg.address.trim_end_matches('/'))
+    format!("{}/v1/{path}", cfg.base_url().trim_end_matches('/'))
 }
 
 /// A failed request, with the HTTP status when the server is the one who
@@ -639,9 +639,9 @@ fn fresh_login(
 }
 
 /// A plain `reqwest::Client`, honoring `timeout_secs` and the mTLS keys.
-/// `tls_server_name` is not wired here: reqwest has no direct knob for an
-/// SNI/certificate-name override independent of the connection address, and
-/// no test in this issue needs it.
+/// With `tls_server_name`, requests go to that name (`VaultConfig::base_url`)
+/// and the name is pinned to the addresses `address` resolves to, here, once.
+/// ponytail: resolved once per client, so a later DNS change needs a new run.
 pub fn build_client(cfg: &VaultConfig) -> Result<reqwest::Client, String> {
     let timeout = Duration::try_from_secs_f64(cfg.timeout_secs)
         .map_err(|error| format!("timeout_secs: {error}"))?;
@@ -659,6 +659,14 @@ pub fn build_client(cfg: &VaultConfig) -> Result<reqwest::Client, String> {
         let identity = reqwest::Identity::from_pem(&pem)
             .map_err(|error| format!("tls_cert/tls_key: {error}"))?;
         builder = builder.identity(identity);
+    }
+    if let Some(name) = &cfg.tls_server_name {
+        let (named, target) = crate::config::sni_override(&cfg.address, name)?;
+        let addrs = target
+            .socket_addrs(|| None)
+            .map_err(|error| format!("address: {error}"))?;
+        // Keyed on the URL's own (lowercased) host, which is what reqwest looks up.
+        builder = builder.resolve_to_addrs(named.host_str().unwrap_or(name), &addrs);
     }
     builder
         .build()
