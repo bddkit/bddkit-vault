@@ -1,16 +1,12 @@
 name: Release
 
-# No `push` trigger yet: Cargo.toml says 0.1.0 and no tag exists, so release-plz
-# would release 0.1.0 on the first push to main. The pre-releases are built by
-# dispatching this workflow with `rebuild_tag`. The release-plz jobs below are
-# gated on `push` for the same reason; restore the trigger and drop the gates
-# when 0.1.0 is meant to ship. The tag must already have a GitHub pre-release
-# (`gh release create <tag> --prerelease`): the jobs only upload assets to it.
 on:
+  push:
+    branches: [main]
   workflow_dispatch:
     inputs:
       rebuild_tag:
-        description: Existing tag to rebuild (for example, v0.1.0-rc.1). Required until the push trigger is restored.
+        description: Existing tag to rebuild (for example, v0.1.0). Leave empty for a normal release.
         required: false
         default: ""
         type: string
@@ -25,7 +21,7 @@ env:
 jobs:
   release:
     name: publish, tag, and release
-    if: ${{ github.event_name == 'push' && inputs.rebuild_tag == '' }}
+    if: ${{ inputs.rebuild_tag == '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -54,7 +50,7 @@ jobs:
 
   release-pr:
     name: release PR
-    if: ${{ github.event_name == 'push' && inputs.rebuild_tag == '' }}
+    if: ${{ inputs.rebuild_tag == '' }}
     runs-on: ubuntu-latest
     permissions:
       contents: write
