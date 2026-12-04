@@ -9,7 +9,7 @@
 
 mod common;
 
-use common::{SEALED_ROLE_ID, bddkit, combined, project};
+use common::{SEALED_ROLE_ID, bddkit, combined, project, run_with_junit, vault_project};
 use serde_json::Value;
 
 /// A plain `doctor` never calls `bddkit_init_instance` (eager or not): it is
@@ -227,6 +227,37 @@ fn sleeping_project(address: &str) -> std::path::PathBuf {
     )
     .expect("config");
     config
+}
+
+/// The issue's own acceptance line, run end to end through the real
+/// binary: a 404 on a `GET` (the server actually refused the request, not
+/// this plugin's own finding) is `class: input` in the JUnit report, the
+/// structured `http` diagnostic the host actually accepted and rendered
+/// (so a wrong shape here would have silently fallen back to `class:
+/// plugin`, which no unit test inside this plugin alone could catch), and
+/// the real approle token never appears unmasked anywhere in the output —
+/// only the host's own `***`.
+#[test]
+fn a_kv_action_refusal_through_the_real_host_is_class_input_and_the_token_stays_masked() {
+    let bin = require_bddkit!();
+    let (address, _revokes) = common::spawn_vault_stub();
+    let feature = "Feature: kv\n  Scenario: missing\n    Given I read vault secret \"secret/nope\" field \"x\" into \"y\"\n";
+    let cfg = vault_project("kv-input", &main_run(&address), feature);
+    let (code, stdout, junit) = run_with_junit(&bin, &cfg);
+    assert_eq!(code, 1, "{stdout}");
+    assert!(junit.contains("type=\"input\""), "{junit}");
+    assert!(
+        junit.contains("404") || junit.contains("no such secret"),
+        "the server's own refusal should be quoted: {junit}"
+    );
+    assert!(
+        junit.contains("X-Vault-Token: ***"),
+        "the structured http diagnostic's own header line, masked by the host: {junit}"
+    );
+    assert!(
+        !stdout.contains("s.approle-tok") && !junit.contains("s.approle-tok"),
+        "the real token must never appear unmasked: stdout={stdout} junit={junit}"
+    );
 }
 
 /// A `shared` instance (`eager_init`) logged in, interrupted mid-scenario:

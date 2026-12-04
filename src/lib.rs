@@ -20,6 +20,8 @@ mod provider;
 mod reply;
 mod runtime;
 mod steps;
+#[cfg(test)]
+mod test_stub;
 
 use std::collections::{BTreeSet, HashMap};
 use std::ffi::{CStr, CString, c_char};
@@ -251,7 +253,7 @@ fn init(request: &str) -> String {
     };
     let session = Session::new();
     if let Err(error) = session.init(&cfg, &http, &SystemClock) {
-        return err(&error);
+        return err(error.message());
     }
     let handle = NEXT_HANDLE.fetch_add(1, Ordering::Relaxed);
     handles().insert(
@@ -304,6 +306,7 @@ pub extern "C" fn bddkit_dispatch(
             session: &h.session,
             clock: &SystemClock,
             mounts: &h.mounts,
+            recorded: std::cell::RefCell::new(Vec::new()),
         };
         steps::route(&kv_ctx, step_index, &request)
     })
