@@ -89,12 +89,20 @@ api PUT "auth/jwt/role/examples" '{
 }' >/dev/null
 
 # --- Kubernetes (TokenReview against the Smocker mock) -----------------
+# kubernetes_ca_cert is a throwaway self-signed cert (examples/fixtures/,
+# no matching key committed): without it, the auth plugin falls back to
+# reading /var/run/secrets/kubernetes.io/serviceaccount/ca.crt, which does
+# not exist in this container, and the config write fails. The TokenReview
+# call itself goes to http://smocker:8080, so the cert's content never gets
+# validated against anything live.
+ca_cert_json="$(printf '%s' "$(cat "$SCRIPT_DIR/fixtures/kubernetes_ca.pem")" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
 enable_if_absent kubernetes kubernetes
-api PUT "auth/kubernetes/config" '{
-  "kubernetes_host": "http://smocker:8080",
-  "token_reviewer_jwt": "bddkit-vault-examples-reviewer",
-  "disable_iss_validation": true
-}' >/dev/null
+api PUT "auth/kubernetes/config" "{
+  \"kubernetes_host\": \"http://smocker:8080\",
+  \"kubernetes_ca_cert\": $ca_cert_json,
+  \"token_reviewer_jwt\": \"bddkit-vault-examples-reviewer\",
+  \"disable_iss_validation\": true
+}" >/dev/null
 api PUT "auth/kubernetes/role/examples" '{
   "bound_service_account_names": ["bddkit"],
   "bound_service_account_namespaces": ["default"],
