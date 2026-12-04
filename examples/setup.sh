@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# Configures a fresh dev-mode Vault or OpenBao (started by docker-compose.yml)
+# with every auth method the examples and the integration tests exercise:
+# AppRole, JWT (static public key) and Kubernetes (TokenReview against the
+# Smocker mock, no real cluster). KV v2 at `secret/` is already there in dev
+# mode, so this script does not touch it.
+#
+# Idempotent: every call is a PUT/POST that overwrites its own target, so
+# running it twice against the same server is harmless.
+#
+# Usage: examples/setup.sh <vault-addr> [smocker-admin-addr]
+# The second argument is only needed once per Smocker instance; omit it to
+# skip the Kubernetes mock (already configured by an earlier call).
+set -euo pipefail
+
+ADDR="${1:?usage: setup.sh <vault-addr> [smocker-admin-addr]}"
+SMOCKER_ADMIN="${2:-}"
+ROOT_TOKEN="${BDDKIT_VAULT_ROOT_TOKEN:-dev-only-token}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+
+api() {
+  local method="$1" path="$2" body="${3:-}"
+  curl -fsS -X "$method" -H "X-Vault-Token: $ROOT_TOKEN" \
+    ${body:+-d "$body"} "$ADDR/v1/$path"
+}
+
+enable_if_absent() {
+  local mount_type="$1" path="$2" mounts
+  # Capture first, then test: a pipe into `grep -q` can make `grep` exit
+  # (and close its end of the pipe) before `curl` finishes writing, which
+  # under `pipefail` fails this whole check rather than just saying "absent".
+  mounts="$(curl -fsS -H "X-Vault-Token: $ROOT_TOKEN" "$ADDR/v1/sys/auth")"
+  if [[ "$mounts" != *"\"$path/\""* ]]; then
+    api POST "sys/auth/$path" "{\"type\":\"$mount_type\"}" >/dev/null
+  fi
+}
+
+# One policy, shared by every non-root method: read/write the examples'
+# secrets, and the mount lookup the KV preflight needs on every path.
+api PUT "sys/policies/acl/examples" '{
+  "policy": "path \"secret/*\" { capabilities = [\"create\",\"read\",\"update\",\"delete\",\"list\"] }\npath \"sys/internal/ui/mounts/*\" { capabilities = [\"read\"] }"
+}' >/dev/null
+
+# --- AppRole -------------------------------------------------------------
+# A custom role_id and secret_id, so examples/vault.yaml can hold a literal
+# value instead of reading what a random generator just produced.
+enable_if_absent approle approle
+api POST "auth/approle/role/examples" '{
+  "token_policies": "examples",
+  "token_ttl": "60s",
+  "token_max_ttl": "120s"
+}' >/dev/null
+api POST "auth/approle/role/examples/role-id" '{
+  "role_id": "bddkit-vault-examples-role"
+}' >/dev/null
+# Unlike role-id, custom-secret-id errors ("SecretID is already
+# registered") on a second call with the same value instead of
+# overwriting it; destroying it first (itself idempotent: a secret_id
+# that was never registered still answers 204) keeps the whole script
+# idempotent without tolerating an error by its wording.
+api POST "auth/approle/role/examples/secret-id/destroy" '{
+  "secret_id": "bddkit-vault-examples-secret"
+}' >/dev/null
+api POST "auth/approle/role/examples/custom-secret-id" '{
+  "secret_id": "bddkit-vault-examples-secret"
+}' >/dev/null
+
+# --- JWT (static public key, no external IdP) --------------------------
+enable_if_absent jwt jwt
+pubkey="$(cat "$SCRIPT_DIR/fixtures/jwt_public.pem")"
+pubkey_json="$(printf '%s' "$pubkey" | python3 -c 'import json,sys; print(json.dumps(sys.stdin.read()))')"
+api PUT "auth/jwt/config" "{
+  \"jwt_validation_pubkeys\": [$pubkey_json],
+  \"bound_issuer\": \"bddkit-vault-examples\"
+}" >/dev/null
+api PUT "auth/jwt/role/examples" '{
+  "role_type": "jwt",
+  "bound_audiences": ["bddkit-vault-examples"],
+  "bound_subject": "bddkit-vault-examples-user",
+  "user_claim": "sub",
+  "token_policies": "examples",
+  "token_ttl": "60s"
+}' >/dev/null
+
+# --- Kubernetes (TokenReview against the Smocker mock) -----------------
+enable_if_absent kubernetes kubernetes
+api PUT "auth/kubernetes/config" '{
+  "kubernetes_host": "http://smocker:8080",
+  "token_reviewer_jwt": "bddkit-vault-examples-reviewer",
+  "disable_iss_validation": true
+}' >/dev/null
+api PUT "auth/kubernetes/role/examples" '{
+  "bound_service_account_names": ["bddkit"],
+  "bound_service_account_namespaces": ["default"],
+  "token_policies": "examples",
+  "token_ttl": "60s"
+}' >/dev/null
+
+if [ -n "$SMOCKER_ADMIN" ]; then
+  curl -fsS -X POST "$SMOCKER_ADMIN/mocks" -H 'Content-Type: application/x-yaml' --data-binary @- <<'YAML' >/dev/null
+- request:
+    method: POST
+    path: /apis/authentication.k8s.io/v1/tokenreviews
+  response:
+    status: 201
+    headers:
+      Content-Type: [application/json]
+    body: >
+      {"apiVersion":"authentication.k8s.io/v1","kind":"TokenReview",
+      "status":{"authenticated":true,
+      "audiences":["https://kubernetes.default.svc"],
+      "user":{"username":"system:serviceaccount:default:bddkit",
+      "uid":"bddkit-vault-examples",
+      "groups":["system:serviceaccounts","system:serviceaccounts:default","system:authenticated"]}}}
+YAML
+fi
+
+echo "setup.sh: $ADDR configured (approle, jwt, kubernetes)"

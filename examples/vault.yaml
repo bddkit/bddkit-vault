@@ -1,0 +1,51 @@
+# KV and login against Vault or OpenBao (the same HTTP API, so one config
+# works for both): started by docker-compose.yml, configured by setup.sh.
+#
+#   docker compose up --wait vault smocker
+#   ./examples/setup.sh http://127.0.0.1:8200 http://127.0.0.1:8082
+#   bddkit run --config examples/vault.yaml
+#
+# Against OpenBao instead, point BDDKIT_VAULT_ADDR at it and set
+# BDDKIT_VAULT_PROVIDER so `provider` names the server actually running
+# (setup.sh takes the address to configure as its own argument, not an
+# environment variable):
+#
+#   docker compose up --wait openbao smocker
+#   ./examples/setup.sh http://127.0.0.1:8300 http://127.0.0.1:8082
+#   BDDKIT_VAULT_ADDR=http://127.0.0.1:8300 BDDKIT_VAULT_PROVIDER=openbao \
+#     bddkit run --config examples/vault.yaml
+#
+# `eager_init` caveat: every instance below logs in when the run starts, not
+# only the one a scenario happens to use (see this plugin's own README). A
+# project that needs different addresses or methods per environment is
+# better served by `.env.<name>` layers over one instance than by declaring
+# more instances than it actually uses.
+paths: [features]
+
+default_vault: main
+
+resources:
+  vault:
+    main:
+      address: "${BDDKIT_VAULT_ADDR:-http://127.0.0.1:8200}"
+      provider: "${BDDKIT_VAULT_PROVIDER:-vault}"
+      method: token
+      token: dev-only-token
+    approle:
+      address: "${BDDKIT_VAULT_ADDR:-http://127.0.0.1:8200}"
+      provider: "${BDDKIT_VAULT_PROVIDER:-vault}"
+      method: approle
+      role_id: bddkit-vault-examples-role
+      secret_id: bddkit-vault-examples-secret
+    jwt:
+      address: "${BDDKIT_VAULT_ADDR:-http://127.0.0.1:8200}"
+      provider: "${BDDKIT_VAULT_PROVIDER:-vault}"
+      method: jwt
+      role: examples
+      jwt_file: examples/fixtures/example.jwt
+    kubernetes:
+      address: "${BDDKIT_VAULT_ADDR:-http://127.0.0.1:8200}"
+      provider: "${BDDKIT_VAULT_PROVIDER:-vault}"
+      method: kubernetes
+      role: examples
+      jwt_file: examples/fixtures/kubernetes-token
