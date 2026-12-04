@@ -63,7 +63,7 @@ impl Session {
         cfg: &VaultConfig,
         http: &reqwest::Client,
         clock: &dyn Clock,
-    ) -> Result<(), String> {
+    ) -> Result<(), SessionError> {
         let lease = fresh_login(cfg, http, clock)?;
         *self.lease.lock().unwrap_or_else(PoisonError::into_inner) = Some(lease);
         Ok(())
@@ -77,7 +77,7 @@ impl Session {
         cfg: &VaultConfig,
         http: &reqwest::Client,
         clock: &dyn Clock,
-    ) -> Result<String, String> {
+    ) -> Result<String, SessionError> {
         let mut guard = self.lease.lock().unwrap_or_else(PoisonError::into_inner);
         // `None` only ever means "revoked": `init` always fills the lease
         // before the handle is given out, so a session this call finds
@@ -85,7 +85,7 @@ impl Session {
         // host allows drop to run concurrently with one. Logging in again
         // here would hand back a token nothing will ever revoke.
         let Some(current) = guard.clone() else {
-            return Err("the vault session is closed".to_string());
+            return Err(SessionError::other("the vault session is closed"));
         };
         if !expired(&current, clock) {
             return Ok(current.token);
@@ -107,10 +107,10 @@ impl Session {
         cfg: &VaultConfig,
         http: &reqwest::Client,
         clock: &dyn Clock,
-    ) -> Result<Option<String>, String> {
+    ) -> Result<Option<String>, SessionError> {
         let mut guard = self.lease.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(current) = guard.clone() else {
-            return Err("no active vault session".to_string());
+            return Err(SessionError::other("no active vault session"));
         };
         if current.token != used_token {
             return Ok(Some(current.token));
@@ -120,22 +120,23 @@ impl Session {
             Ok(_) => return Ok(None),
             // 401/403 is Vault's own "this token is no good"; anything
             // else (a timeout, a 5xx, a sealed server) is not evidence the
-            // token is dead, and must not cost it a login or a revoke.
+            // token is dead, and must not cost it a login or a revoke. Its
+            // own `transport` (a 503 reads the same way here as everywhere
+            // else) survives into the `SessionError` this hands back.
             Err(error)
                 if !matches!(
                     error.status,
                     Some(reqwest::StatusCode::UNAUTHORIZED | reqwest::StatusCode::FORBIDDEN)
                 ) =>
             {
-                return Err(error.message);
+                return Err(SessionError::from(error));
             }
             Err(_) => {}
         }
         if cfg.method == Method::Token {
-            return Err(
-                "the token expired or was revoked; a role-based login method is the way for CI"
-                    .to_string(),
-            );
+            return Err(SessionError::other(
+                "the token expired or was revoked; a role-based login method is the way for CI",
+            ));
         }
         let lease = fresh_login(cfg, http, clock)?;
         let token = lease.token.clone();
@@ -169,7 +170,7 @@ fn renew_or_relogin(
     http: &reqwest::Client,
     clock: &dyn Clock,
     current: &Lease,
-) -> Result<Lease, String> {
+) -> Result<Lease, SessionError> {
     if current.renewable
         && let Ok(renewed) = renew_self(cfg, http, clock, current)
         && renewed.duration >= current.duration
@@ -192,9 +193,21 @@ pub(crate) fn url(cfg: &VaultConfig, path: &str) -> String {
 /// safe to treat as a dead token. `probe.rs` reads both fields to tell its
 /// four live-check failures apart; `pub(crate)` so the KV layer can tell a
 /// server refusal from a transport failure the same way.
+///
+/// `transport` is set at birth, at the one site that knows which kind of
+/// failure this is (never inferred later from `status` or from the message
+/// text): a connect-time failure (no connection, a TLS error), a failure to
+/// read the response body, and a 503 (Vault's and OpenBao's own code for
+/// "sealed" or "standby") are `transport`; a malformed JSON reply and every
+/// other status are not.
 pub(crate) struct RequestError {
     pub(crate) status: Option<reqwest::StatusCode>,
+    pub(crate) transport: bool,
     pub(crate) message: String,
+    /// The response's own raw text, when there was a response to read: a
+    /// diagnostic shows this, never `message` (already prefixed with the
+    /// method, the URL and `vault_errors`' extraction of it).
+    pub(crate) body: Option<String>,
 }
 
 impl From<RequestError> for String {
@@ -207,8 +220,56 @@ impl From<String> for RequestError {
     fn from(message: String) -> RequestError {
         RequestError {
             status: None,
+            transport: false,
             message,
+            body: None,
         }
+    }
+}
+
+/// What `Session::ensure`/`on_forbidden` propagate: whether the login,
+/// renewal or `lookup-self` behind a request failed at the transport level
+/// (never reached the server, or the server answered sealed/standby) or for
+/// any other reason. Carries no `status`: by the time a failure reaches this
+/// type the only decision left is `not_yet`/`transport` vs the plugin
+/// default, which the variant alone answers (`kv.rs`'s `From<SessionError>
+/// for KvError` matches it directly).
+#[derive(Debug)]
+pub(crate) enum SessionError {
+    Transport(String),
+    Other(String),
+}
+
+impl SessionError {
+    pub(crate) fn message(&self) -> &str {
+        match self {
+            SessionError::Transport(m) | SessionError::Other(m) => m,
+        }
+    }
+
+    fn other(message: impl Into<String>) -> Self {
+        SessionError::Other(message.into())
+    }
+}
+
+impl From<RequestError> for SessionError {
+    fn from(error: RequestError) -> Self {
+        if error.transport {
+            SessionError::Transport(error.message)
+        } else {
+            SessionError::Other(error.message)
+        }
+    }
+}
+
+/// Every other error a login/renewal can fail with (a malformed reply, a
+/// missing `jwt_file`, `method: token` having no login) is this plugin's own
+/// finding, not a transport failure: the plugin default (`plugin`) is
+/// exactly right for it, so a plain `String` becomes `Other`, never
+/// `Transport`, with no inference involved.
+impl From<String> for SessionError {
+    fn from(message: String) -> Self {
+        SessionError::Other(message)
     }
 }
 
@@ -274,9 +335,11 @@ pub(crate) async fn request_json(
     body: Option<Value>,
     content_type: &str,
 ) -> Result<Value, RequestError> {
-    let no_status = |message: String| RequestError {
+    let no_status = |message: String, body: Option<String>| RequestError {
         status: None,
+        transport: false,
         message,
+        body,
     };
     let mut request = http.request(method.clone(), &url);
     if let Some(namespace) = namespace {
@@ -290,24 +353,40 @@ pub(crate) async fn request_json(
             .header("content-type", content_type)
             .body(serde_json::to_string(body).unwrap_or_default());
     }
-    let response = request
-        .send()
-        .await
-        .map_err(|error| no_status(classify_connect_error(&method, &url, &error)))?;
+    let response = request.send().await.map_err(|error| RequestError {
+        status: None,
+        transport: true,
+        message: classify_connect_error(&method, &url, &error),
+        body: None,
+    })?;
     let status = response.status();
-    let text = response.text().await.unwrap_or_default();
+    let text = response.text().await.map_err(|error| RequestError {
+        status: Some(status),
+        transport: true,
+        message: format!("{method} {url}: reading the response body failed: {error}"),
+        body: None,
+    })?;
     if !status.is_success() {
         return Err(RequestError {
             status: Some(status),
+            // Vault's and OpenBao's own code for "sealed" or "standby", on
+            // every endpoint alike (`probe.rs`'s `classify_response_error`
+            // reads the same status the same way).
+            transport: status == reqwest::StatusCode::SERVICE_UNAVAILABLE,
             message: format!("{method} {url}: {}", vault_errors(&text, status)),
+            body: Some(text),
         });
     }
     if text.trim().is_empty() {
         // `revoke-self` (and any other call) answers 204 No Content.
         return Ok(Value::Null);
     }
-    serde_json::from_str(&text)
-        .map_err(|error| no_status(format!("{method} {url}: malformed JSON reply ({error})")))
+    serde_json::from_str(&text).map_err(|error| {
+        no_status(
+            format!("{method} {url}: malformed JSON reply ({error})"),
+            Some(text),
+        )
+    })
 }
 
 /// Vault's error body is `{"errors": ["..."]}`; falls back to the bare
@@ -409,7 +488,7 @@ fn jwt_value(cfg: &VaultConfig) -> Result<String, String> {
 }
 
 /// `POST auth/<mount>/login` for every method but `token`.
-fn log_in(cfg: &VaultConfig, http: &reqwest::Client) -> Result<String, String> {
+fn log_in(cfg: &VaultConfig, http: &reqwest::Client) -> Result<String, SessionError> {
     let reply = block_on(request_json(
         http,
         reqwest::Method::POST,
@@ -421,8 +500,8 @@ fn log_in(cfg: &VaultConfig, http: &reqwest::Client) -> Result<String, String> {
     ))?;
     reply["auth"]["client_token"]
         .as_str()
-        .ok_or_else(|| "login reply has no auth.client_token".to_string())
         .map(str::to_string)
+        .ok_or_else(|| SessionError::other("login reply has no auth.client_token"))
 }
 
 /// The eager login (and every re-login after it): the method-specific login
@@ -432,7 +511,7 @@ fn fresh_login(
     cfg: &VaultConfig,
     http: &reqwest::Client,
     clock: &dyn Clock,
-) -> Result<Lease, String> {
+) -> Result<Lease, SessionError> {
     let (token, from_login) = if cfg.method == Method::Token {
         (cfg.token.clone().unwrap_or_default(), false)
     } else {
@@ -440,7 +519,7 @@ fn fresh_login(
     };
     let data = lookup_self(http, cfg, &token)?;
     let Some(ttl) = data["data"]["ttl"].as_u64() else {
-        return Err("lookup-self reply has no data.ttl".to_string());
+        return Err(SessionError::other("lookup-self reply has no data.ttl"));
     };
     Ok(Lease {
         token,
@@ -479,475 +558,5 @@ pub fn build_client(cfg: &VaultConfig) -> Result<reqwest::Client, String> {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::clock::FakeClock;
-    use axum::extract::State;
-    use axum::http::StatusCode;
-    use axum::routing::{get, post};
-    use axum::{Json, Router};
-    use std::sync::Arc;
-    use std::sync::atomic::{AtomicU32, Ordering};
-
-    #[derive(Default)]
-    struct Counts {
-        login: AtomicU32,
-        lookup: AtomicU32,
-        renew: AtomicU32,
-        revoke: AtomicU32,
-    }
-
-    /// Whether the current token answers `lookup-self` as alive, whether
-    /// `renew-self` succeeds for it, and — for the "any failure but a dead
-    /// token" case — whether `lookup-self` answers with a plain server
-    /// error instead of 403.
-    struct Stub {
-        counts: Counts,
-        token_alive: std::sync::atomic::AtomicBool,
-        renewable: std::sync::atomic::AtomicBool,
-        lookup_down: std::sync::atomic::AtomicBool,
-        /// The `jwt` field `auth/jwt/login` last received, so a test can
-        /// prove `jwt_file` was re-read rather than cached.
-        last_jwt: Mutex<Option<String>>,
-    }
-
-    fn spawn_stub() -> (String, Arc<Stub>) {
-        let stub = Arc::new(Stub {
-            counts: Counts::default(),
-            token_alive: std::sync::atomic::AtomicBool::new(true),
-            renewable: std::sync::atomic::AtomicBool::new(true),
-            lookup_down: std::sync::atomic::AtomicBool::new(false),
-            last_jwt: Mutex::new(None),
-        });
-        let app_stub = Arc::clone(&stub);
-        let app = Router::new()
-            .route("/v1/auth/approle/login", post(login))
-            .route("/v1/auth/jwt/login", post(jwt_login))
-            .route("/v1/auth/token/lookup-self", get(lookup))
-            .route("/v1/auth/token/renew-self", post(renew))
-            .route("/v1/auth/token/revoke-self", post(revoke))
-            .with_state(app_stub);
-        let (tx, rx) = std::sync::mpsc::channel();
-        std::thread::spawn(move || {
-            let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
-            runtime.block_on(async move {
-                let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                    .await
-                    .expect("bind");
-                tx.send(listener.local_addr().expect("addr"))
-                    .expect("send addr");
-                axum::serve(listener, app).await.expect("serve");
-            });
-        });
-        let addr: std::net::SocketAddr = rx.recv().expect("addr");
-        (format!("http://{addr}"), stub)
-    }
-
-    /// Each login issues a new token (`s.tok-1`, `s.tok-2`, …), so a test can
-    /// tell which login a caller is still holding.
-    fn issue(stub: &Stub) -> String {
-        let n = stub.counts.login.fetch_add(1, Ordering::SeqCst) + 1;
-        stub.token_alive.store(true, Ordering::SeqCst);
-        format!("s.tok-{n}")
-    }
-
-    async fn login(State(stub): State<Arc<Stub>>) -> Json<Value> {
-        let token = issue(&stub);
-        Json(json!({"auth": {"client_token": token, "lease_duration": 30, "renewable": true}}))
-    }
-
-    async fn jwt_login(State(stub): State<Arc<Stub>>, body: String) -> Json<Value> {
-        let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
-        *stub.last_jwt.lock().unwrap_or_else(PoisonError::into_inner) =
-            parsed["jwt"].as_str().map(str::to_string);
-        let token = issue(&stub);
-        Json(json!({"auth": {"client_token": token, "lease_duration": 30, "renewable": true}}))
-    }
-
-    async fn lookup(State(stub): State<Arc<Stub>>) -> (StatusCode, Json<Value>) {
-        stub.counts.lookup.fetch_add(1, Ordering::SeqCst);
-        if stub.lookup_down.load(Ordering::SeqCst) {
-            return (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"errors": ["sealed"]})),
-            );
-        }
-        if stub.token_alive.load(Ordering::SeqCst) {
-            (
-                StatusCode::OK,
-                Json(json!({
-                    "data": {"ttl": 30, "renewable": stub.renewable.load(Ordering::SeqCst)},
-                })),
-            )
-        } else {
-            (
-                StatusCode::FORBIDDEN,
-                Json(json!({"errors": ["permission denied"]})),
-            )
-        }
-    }
-
-    async fn renew(State(stub): State<Arc<Stub>>) -> (StatusCode, Json<Value>) {
-        stub.counts.renew.fetch_add(1, Ordering::SeqCst);
-        if stub.renewable.load(Ordering::SeqCst) {
-            (
-                StatusCode::OK,
-                Json(json!({"auth": {"renewable": true, "lease_duration": 30}})),
-            )
-        } else {
-            (
-                StatusCode::BAD_REQUEST,
-                Json(json!({"errors": ["lease is not renewable"]})),
-            )
-        }
-    }
-
-    async fn revoke(State(stub): State<Arc<Stub>>) -> StatusCode {
-        stub.counts.revoke.fetch_add(1, Ordering::SeqCst);
-        StatusCode::NO_CONTENT
-    }
-
-    fn approle_config(address: &str) -> VaultConfig {
-        VaultConfig::parse(&json!({
-            "address": address,
-            "method": "approle",
-            "role_id": "r",
-            "secret_id": "s",
-        }))
-        .expect("valid")
-    }
-
-    fn token_config(address: &str) -> VaultConfig {
-        VaultConfig::parse(&json!({
-            "address": address,
-            "method": "token",
-            "token": "dev-only-token",
-        }))
-        .expect("valid")
-    }
-
-    /// `jwt_file` must exist for `VaultConfig::parse` to accept it, so this
-    /// writes a real file under the test's own temp directory.
-    fn jwt_config(address: &str, jwt_file: &std::path::Path) -> VaultConfig {
-        VaultConfig::parse(&json!({
-            "address": address,
-            "method": "jwt",
-            "role": "r",
-            "jwt_file": jwt_file.to_str().expect("utf-8 path"),
-        }))
-        .expect("valid")
-    }
-
-    #[test]
-    fn init_logs_in_then_looks_up_self_for_a_role_based_method() {
-        let (address, stub) = spawn_stub();
-        let http = build_client(&approle_config(&address)).expect("client");
-        let session = Session::new();
-        session
-            .init(
-                &approle_config(&address),
-                &http,
-                &FakeClock::new(Duration::ZERO),
-            )
-            .expect("login");
-        assert_eq!(stub.counts.login.load(Ordering::SeqCst), 1);
-        assert_eq!(stub.counts.lookup.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn init_for_method_token_only_looks_up_self() {
-        let (address, stub) = spawn_stub();
-        let http = build_client(&token_config(&address)).expect("client");
-        let session = Session::new();
-        session
-            .init(
-                &token_config(&address),
-                &http,
-                &FakeClock::new(Duration::ZERO),
-            )
-            .expect("lookup");
-        assert_eq!(stub.counts.login.load(Ordering::SeqCst), 0);
-        assert_eq!(stub.counts.lookup.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn ensure_renews_once_the_lease_drops_below_a_third() {
-        let (address, stub) = spawn_stub();
-        let cfg = approle_config(&address);
-        let http = build_client(&cfg).expect("client");
-        let clock = FakeClock::new(Duration::ZERO);
-        let session = Session::new();
-        session.init(&cfg, &http, &clock).expect("login");
-        clock.set(Duration::from_secs(21)); // 30s lease, 2/3 gone
-        let token = session.ensure(&cfg, &http, &clock).expect("ensure");
-        assert_eq!(token, "s.tok-1", "renew keeps the same token");
-        assert_eq!(stub.counts.renew.load(Ordering::SeqCst), 1);
-        assert_eq!(stub.counts.login.load(Ordering::SeqCst), 1, "no re-login");
-    }
-
-    #[test]
-    fn ensure_does_not_renew_before_two_thirds_of_the_lease_are_gone() {
-        let (address, stub) = spawn_stub();
-        let cfg = approle_config(&address);
-        let http = build_client(&cfg).expect("client");
-        let clock = FakeClock::new(Duration::ZERO);
-        let session = Session::new();
-        session.init(&cfg, &http, &clock).expect("login");
-        clock.set(Duration::from_secs(11)); // 30s lease, well under 2/3 gone
-        let token = session.ensure(&cfg, &http, &clock).expect("ensure");
-        assert_eq!(token, "s.tok-1");
-        assert_eq!(stub.counts.renew.load(Ordering::SeqCst), 0, "too early");
-        assert_eq!(stub.counts.login.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn eight_workers_on_an_expiring_token_cause_one_new_login() {
-        let (address, stub) = spawn_stub();
-        let cfg = approle_config(&address);
-        let http = build_client(&cfg).expect("client");
-        let clock = FakeClock::new(Duration::ZERO);
-        let session = Arc::new(Session::new());
-        session.init(&cfg, &http, &clock).expect("login");
-        // Still believed renewable from the init lookup, so every caller
-        // tries `renew-self` first; the server now refuses it (lease is
-        // not renewable), so each falls through to a fresh login instead —
-        // this proves single-flight on the login path, not the cheaper
-        // renew path. `ensure_logs_in_again_when_the_lease_is_not_renewable`
-        // covers the other case, where `current.renewable` is already
-        // false and `renew-self` is never even tried.
-        stub.renewable.store(false, Ordering::SeqCst);
-        clock.set(Duration::from_secs(21));
-        let barrier = Arc::new(std::sync::Barrier::new(8));
-        let handles: Vec<_> = (0..8)
-            .map(|_| {
-                let session = Arc::clone(&session);
-                let cfg = cfg.clone();
-                let http = http.clone();
-                let barrier = Arc::clone(&barrier);
-                let clock = FakeClock::new(Duration::from_secs(21));
-                std::thread::spawn(move || {
-                    barrier.wait();
-                    session.ensure(&cfg, &http, &clock).expect("ensure")
-                })
-            })
-            .collect();
-        for h in handles {
-            h.join().expect("thread");
-        }
-        assert_eq!(
-            stub.counts.login.load(Ordering::SeqCst),
-            2,
-            "1 setup + 1 shared"
-        );
-    }
-
-    #[test]
-    fn a_403_of_a_live_token_causes_no_new_login() {
-        let (address, stub) = spawn_stub();
-        let cfg = approle_config(&address);
-        let http = build_client(&cfg).expect("client");
-        let clock = FakeClock::new(Duration::ZERO);
-        let session = Session::new();
-        session.init(&cfg, &http, &clock).expect("login");
-        let result = session
-            .on_forbidden("s.tok-1", &cfg, &http, &clock)
-            .expect("checked");
-        assert_eq!(result, None, "a real refusal, not a dead token");
-        assert_eq!(stub.counts.login.load(Ordering::SeqCst), 1);
-    }
-
-    #[test]
-    fn a_403_of_a_dead_token_causes_exactly_one_new_login() {
-        let (address, stub) = spawn_stub();
-        let cfg = approle_config(&address);
-        let http = build_client(&cfg).expect("client");
-        let clock = FakeClock::new(Duration::ZERO);
-        let session = Session::new();
-        session.init(&cfg, &http, &clock).expect("login");
-        stub.token_alive.store(false, Ordering::SeqCst);
-        let result = session
-            .on_forbidden("s.tok-1", &cfg, &http, &clock)
-            .expect("checked");
-        assert_eq!(
-            result,
-            Some("s.tok-2".to_string()),
-            "a fresh, different token"
-        );
-        assert_eq!(stub.counts.login.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn two_403s_of_the_same_already_replaced_token_cause_only_one_login() {
-        let (address, stub) = spawn_stub();
-        let cfg = approle_config(&address);
-        let http = build_client(&cfg).expect("client");
-        let clock = FakeClock::new(Duration::ZERO);
-        let session = Session::new();
-        session.init(&cfg, &http, &clock).expect("login"); // s.tok-1
-        stub.token_alive.store(false, Ordering::SeqCst);
-        let first = session
-            .on_forbidden("s.tok-1", &cfg, &http, &clock)
-            .expect("checked");
-        assert_eq!(first, Some("s.tok-2".to_string()));
-        // A second caller that also used the now-stale "s.tok-1": the
-        // session already moved on, so this must not cost a second login.
-        let second = session
-            .on_forbidden("s.tok-1", &cfg, &http, &clock)
-            .expect("checked");
-        assert_eq!(second, Some("s.tok-2".to_string()));
-        assert_eq!(
-            stub.counts.login.load(Ordering::SeqCst),
-            2,
-            "1 setup + 1 shared"
-        );
-    }
-
-    #[test]
-    fn a_403_caused_by_a_server_error_is_not_treated_as_a_dead_token() {
-        let (address, stub) = spawn_stub();
-        let cfg = approle_config(&address);
-        let http = build_client(&cfg).expect("client");
-        let clock = FakeClock::new(Duration::ZERO);
-        let session = Session::new();
-        session.init(&cfg, &http, &clock).expect("login");
-        stub.lookup_down.store(true, Ordering::SeqCst);
-        let error = session
-            .on_forbidden("s.tok-1", &cfg, &http, &clock)
-            .unwrap_err();
-        assert!(error.contains("sealed") || error.contains("503"), "{error}");
-        assert_eq!(
-            stub.counts.login.load(Ordering::SeqCst),
-            1,
-            "a lookup-self outage must not be mistaken for a dead token"
-        );
-    }
-
-    #[test]
-    fn ensure_logs_in_again_when_the_lease_is_not_renewable() {
-        let (address, stub) = spawn_stub();
-        let cfg = approle_config(&address);
-        let http = build_client(&cfg).expect("client");
-        let clock = FakeClock::new(Duration::ZERO);
-        // Not renewable from the very first `lookup-self`, so `ensure` must
-        // skip `renew-self` entirely rather than try it and fail.
-        stub.renewable.store(false, Ordering::SeqCst);
-        let session = Session::new();
-        session.init(&cfg, &http, &clock).expect("login"); // s.tok-1
-        clock.set(Duration::from_secs(21)); // 2/3 of a 30s lease gone
-        let token = session.ensure(&cfg, &http, &clock).expect("ensure");
-        assert_eq!(token, "s.tok-2", "logged in again, not renewed");
-        assert_eq!(stub.counts.renew.load(Ordering::SeqCst), 0, "never tried");
-        assert_eq!(stub.counts.login.load(Ordering::SeqCst), 2);
-    }
-
-    #[test]
-    fn jwt_file_is_re_read_on_every_login() {
-        let (address, stub) = spawn_stub();
-        let dir = std::env::temp_dir().join(format!(
-            "bddkit-vault-jwt-{}-{}",
-            std::process::id(),
-            std::line!()
-        ));
-        std::fs::create_dir_all(&dir).expect("mkdir");
-        let jwt_file = dir.join("token");
-        std::fs::write(&jwt_file, "first-jwt\n").expect("write");
-        let cfg = jwt_config(&address, &jwt_file);
-        let http = build_client(&cfg).expect("client");
-        let clock = FakeClock::new(Duration::ZERO);
-        let session = Session::new();
-        session.init(&cfg, &http, &clock).expect("login");
-        assert_eq!(
-            *stub.last_jwt.lock().unwrap(),
-            Some("first-jwt".to_string())
-        );
-        // The service-account token rotated: a new login must pick up the
-        // new content, never a cached copy of the old one.
-        std::fs::write(&jwt_file, "second-jwt\n").expect("rewrite");
-        stub.token_alive.store(false, Ordering::SeqCst);
-        session
-            .on_forbidden("s.tok-1", &cfg, &http, &clock)
-            .expect("re-login");
-        assert_eq!(
-            *stub.last_jwt.lock().unwrap(),
-            Some("second-jwt".to_string())
-        );
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn a_dead_method_token_token_fails_with_no_new_login_possible() {
-        let (address, stub) = spawn_stub();
-        let cfg = token_config(&address);
-        let http = build_client(&cfg).expect("client");
-        let clock = FakeClock::new(Duration::ZERO);
-        let session = Session::new();
-        session.init(&cfg, &http, &clock).expect("lookup");
-        stub.token_alive.store(false, Ordering::SeqCst);
-        let error = session
-            .on_forbidden("dev-only-token", &cfg, &http, &clock)
-            .unwrap_err();
-        assert!(error.contains("expired or was revoked"), "{error}");
-        assert_eq!(stub.counts.login.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn revoke_fires_for_a_login_token_but_not_for_method_token() {
-        let (address, stub) = spawn_stub();
-        let cfg = approle_config(&address);
-        let http = build_client(&cfg).expect("client");
-        let clock = FakeClock::new(Duration::ZERO);
-        let session = Session::new();
-        session.init(&cfg, &http, &clock).expect("login");
-        session.revoke(&cfg, &http).expect("revoke");
-        assert_eq!(stub.counts.revoke.load(Ordering::SeqCst), 1);
-
-        let (address2, stub2) = spawn_stub();
-        let cfg2 = token_config(&address2);
-        let http2 = build_client(&cfg2).expect("client");
-        let session2 = Session::new();
-        session2.init(&cfg2, &http2, &clock).expect("lookup");
-        session2.revoke(&cfg2, &http2).expect("no-op revoke");
-        assert_eq!(stub2.counts.revoke.load(Ordering::SeqCst), 0);
-    }
-
-    #[test]
-    fn ensure_after_revoke_errors_instead_of_logging_in_on_a_closed_session() {
-        let (address, stub) = spawn_stub();
-        let cfg = approle_config(&address);
-        let http = build_client(&cfg).expect("client");
-        let clock = FakeClock::new(Duration::ZERO);
-        let session = Session::new();
-        session.init(&cfg, &http, &clock).expect("login");
-        session.revoke(&cfg, &http).expect("revoke");
-        let error = session.ensure(&cfg, &http, &clock).unwrap_err();
-        assert!(error.contains("closed"), "{error}");
-        assert_eq!(
-            stub.counts.login.load(Ordering::SeqCst),
-            1,
-            "a closed session must not log in again behind no one's back"
-        );
-    }
-
-    #[test]
-    fn a_short_renewal_against_max_ttl_triggers_a_fresh_login_instead() {
-        // The same stub answers `renew-self` with the fixed 30s this test's
-        // config never changes; a renewal that comes back shorter than the
-        // lease's own duration must be rejected even when it still succeeds.
-        // Exercised through `renew_or_relogin` directly: its only caller
-        // under test, `ensure`, already covers the "renews when enough" and
-        // "logs in again when told" paths above.
-        let (address, _stub) = spawn_stub();
-        let cfg = approle_config(&address);
-        let http = build_client(&cfg).expect("client");
-        let clock = FakeClock::new(Duration::ZERO);
-        let current = Lease {
-            token: "old".to_string(),
-            renewable: true,
-            duration: Duration::from_mins(1), // longer than the stub's fixed 30s renewal
-            obtained: Duration::ZERO,
-            from_login: true,
-        };
-        let lease = renew_or_relogin(&cfg, &http, &clock, &current).expect("fresh login");
-        assert_eq!(lease.token, "s.tok-1", "logged in again, not renewed");
-    }
-}
+#[path = "login_tests.rs"]
+mod tests;
