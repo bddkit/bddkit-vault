@@ -42,11 +42,11 @@ default_vault: main
 | `jwt` | for `method: jwt`: the token itself; exactly one of `jwt` and `jwt_file` |
 | `jwt_file` | a file holding the token, read fresh at every login; defaults to the Kubernetes service account token path for `method: kubernetes` |
 | `tls_ca`, `tls_cert`, `tls_key` | TLS material; `tls_cert` and `tls_key` go together |
-| `tls_server_name` | not supported yet: refused at config time (see below) |
+| `tls_server_name` | the host name the server's certificate is verified against and sent as SNI, while `address` stays where the connection goes; needs an `https` address and a bare host name |
 | `timeout_secs` | limit on one HTTP request; default 10 |
 | `transit_mount` | where transit is mounted; default `transit` (transit steps are not implemented yet) |
 
-`tls_server_name` is refused rather than silently ignored: `reqwest` has no SNI/certificate-name override independent of the connection address, so this plugin cannot honour the key yet. Point `address` at a name the certificate already covers instead.
+`tls_server_name` serves a server reachable only by IP, or behind a load balancer whose certificate carries another name: requests are sent to that name (so the `Host` header carries it too) and it is pinned to the addresses `address` resolves to, once, when the instance starts. A proxy in the environment (`HTTPS_PROXY`, `ALL_PROXY`) resolves `tls_server_name` itself, so the pin does not apply, and a `NO_PROXY` entry written for the `address` host no longer matches: list `tls_server_name` there instead.
 
 ### `eager_init`: every declared instance logs in at startup
 

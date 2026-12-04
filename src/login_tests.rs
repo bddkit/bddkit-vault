@@ -485,3 +485,51 @@ fn a_short_renewal_against_max_ttl_triggers_a_fresh_login_instead() {
     let lease = renew_or_relogin(&cfg, &http, &clock, &current, None).expect("fresh login");
     assert_eq!(lease.token, "s.tok-1", "logged in again, not renewed");
 }
+
+#[test]
+fn tls_server_name_is_sent_as_sni_to_the_address_it_is_pinned_to() {
+    use std::io::Read;
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    let port = listener.local_addr().expect("addr").port();
+    // A regression must fail, not hang: the accept gives up after 5 s.
+    listener.set_nonblocking(true).expect("nonblocking");
+    let hello = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let mut conn = loop {
+            match listener.accept() {
+                Ok((conn, _)) => break conn,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                Err(error) => panic!("nothing connected: {error}"),
+            }
+        };
+        conn.set_nonblocking(false).expect("blocking");
+        conn.set_read_timeout(Some(Duration::from_secs(5)))
+            .expect("timeout");
+        let mut buf = [0u8; 2048];
+        let n = conn.read(&mut buf).expect("read");
+        buf[..n].to_vec()
+    });
+    let cfg = VaultConfig::parse(&serde_json::json!({
+        "address": format!("https://127.0.0.1:{port}"),
+        "method": "token",
+        "token": "t",
+        "tls_server_name": "Vault.SNI.test",
+    }))
+    .expect("valid");
+    let http = build_client(&cfg).expect("client");
+    // The handshake never completes (the peer is not a TLS server); only
+    // where it went and what it announced matter.
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let _ = rt.block_on(async { http.get(url(&cfg, "sys/health")).send().await });
+    let hello = hello.join().expect("thread");
+    let name = b"vault.sni.test";
+    assert!(
+        hello.windows(name.len()).any(|w| w == name),
+        "no SNI in the ClientHello"
+    );
+}
