@@ -19,9 +19,15 @@ ROOT_TOKEN="${BDDKIT_VAULT_ROOT_TOKEN:-dev-only-token}"
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 api() {
-  local method="$1" path="$2" body="${3:-}"
-  curl -fsS -X "$method" -H "X-Vault-Token: $ROOT_TOKEN" \
-    ${body:+-d "$body"} "$ADDR/v1/$path"
+  local method="$1" path="$2" body="${3:-}" response status
+  response="$(curl -sS -w '\n%{http_code}' -X "$method" -H "X-Vault-Token: $ROOT_TOKEN" \
+    ${body:+-d "$body"} "$ADDR/v1/$path")"
+  status="${response##*$'\n'}"
+  if [[ "$status" -ge 400 ]]; then
+    echo "setup.sh: $method $ADDR/v1/$path -> $status: ${response%$'\n'*}" >&2
+    exit 1
+  fi
+  printf '%s' "${response%$'\n'*}"
 }
 
 enable_if_absent() {
