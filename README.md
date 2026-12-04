@@ -1,3 +1,119 @@
 # bddkit-vault
 
-A bddkit plugin for HashiCorp Vault and OpenBao: KV, transit and setup steps, role-based login. Work in progress.
+A bddkit plugin for HashiCorp Vault and OpenBao: KV secrets (write, patch, delete, destroy, read and assertions) and role-based login (token, AppRole, JWT, Kubernetes). Transit steps are a later phase.
+
+It speaks the Vault HTTP API, so it works unchanged against OpenBao too: set `provider: openbao`. `provider` selects which server's adapter this plugin uses — today that is the name in `doctor --live`'s detail (`Vault 2.2.2 (unsealed) as …` / `OpenBao 2.7.3 (unsealed) as …`) and the (currently empty, for both) list of steps a future phase's adapter may not support on one server — but it is never detected from the server itself, so set it to match whichever one `address` actually points at.
+
+## Install
+
+```sh
+bddkit plugin install bddkit/bddkit-vault
+```
+
+Written against plugin ABI 5, so it needs a bddkit that loads that generation (0.6.2 at the time of writing; CI's `HOST_TAG` names the exact version tested against).
+
+## Config
+
+```yaml
+resources:
+  vault:
+    main:
+      address: http://127.0.0.1:8200
+      method: token
+      token: ${VAULT_DEV_ROOT_TOKEN}
+    ci:
+      address: https://vault.internal:8200
+      method: jwt
+      role: bddkit-acceptance
+      jwt_file: ${BDDKIT_ID_TOKEN_FILE}
+default_vault: main
+```
+
+| Key | Meaning |
+|---|---|
+| `address` | required; server address, `http://` or `https://` |
+| `provider` | `vault` or `openbao`; default `vault` |
+| `namespace` | sent as `X-Vault-Namespace` on every authenticated request, the login included; not sent on the unauthenticated `sys/health` probe `doctor --live` makes, which is root-only on a namespaced server |
+| `method` | required; `token`, `approle`, `jwt` or `kubernetes` |
+| `auth_mount` | where the login method is mounted; default the method's own name |
+| `token` | a ready token; for `method: token` |
+| `role_id`, `secret_id` | for `method: approle`, together |
+| `role` | the role of `method: jwt` or `method: kubernetes` |
+| `jwt` | for `method: jwt`: the token itself; exactly one of `jwt` and `jwt_file` |
+| `jwt_file` | a file holding the token, read fresh at every login; defaults to the Kubernetes service account token path for `method: kubernetes` |
+| `tls_ca`, `tls_cert`, `tls_key` | TLS material; `tls_cert` and `tls_key` go together |
+| `tls_server_name` | not supported yet: refused at config time (see below) |
+| `timeout_secs` | limit on one HTTP request; default 10 |
+| `transit_mount` | where transit is mounted; default `transit` (transit steps are not implemented yet) |
+
+`tls_server_name` is refused rather than silently ignored: `reqwest` has no SNI/certificate-name override independent of the connection address, so this plugin cannot honour the key yet. Point `address` at a name the certificate already covers instead.
+
+### `eager_init`: every declared instance logs in at startup
+
+The host initialises every instance a config declares when the run starts, whether or not a scenario ends up using it — that is what lets the login's own failure show up before the first scenario, not buried inside one. `examples/vault.yaml`'s four instances therefore log in on every run: three real logins to keep alive and revoke at the end (`approle`, `jwt`, `kubernetes`), and `main`'s ready `token`, which never logs in or gets revoked at all.
+
+A project that only ever needs one method, but a different address or credential per environment, is better served by one instance and a `.env.<name>` layer (`--env <name>` / `APP_ENV`, see the host's README) than by declaring an instance per environment: the layer swaps `address` and the credential fields under the same instance name, so nothing un-needed logs in.
+
+### Masking by field name, and its consequence
+
+`token`, `role_id`, `secret_id` and `jwt` in the config are always masked: this plugin reports them to the host as its own secrets (the ABI's `secrets` reply), which is exactly what that mechanism is for — `role_id` and `jwt`, for instance, carry no word the host's generic filters would otherwise recognise on their own.
+
+A secret's own *data* goes through the host's two generic, and separate, by-name rules instead — this plugin cannot know which of your fields are sensitive, so it tells the host nothing about them:
+
+- **`privacy.fields`** (default `password`, `secret`, `token`) catches a key in the secret's data by its own name. A field named `api_key` is *not* caught by the default list: `key` (or `api_key`) has to be added to `privacy.fields` first. Once a long-enough value (`privacy.min_length`, default 7 characters — a shorter one is never added) is caught this way, it joins that file's masked set and stays `***` wherever it reappears in that file's output, whatever it is later called: `I write vault secret "<path>" with:` a `password` field, then `I read vault secret "<path>" field "password" into "p"`, and `p` still shows `***` — the *value*, not the name `p`, is what was caught. A short value (`ab12`) is never caught this way at all, and prints as written.
+- **`privacy.words`** (default `secret`) catches a *scenario variable's own name*, regardless of where its value came from: `I read vault secret "<path>" field "api_key" into "my_secret"` masks `my_secret`, because `secret` is in the variable's name, even though `api_key` is not a `privacy.fields` word. The same `api_key` read into `k` is masked by neither rule.
+
+The two lists share only the word `secret`; otherwise they do not overlap, and neither one's word masks what only the other list's word would catch: naming a destination variable `db_password` does nothing on its own (`password` is a `privacy.fields` word, not a `privacy.words` one), and reading an uncaught field into a variable with no `privacy.words` word in its name leaves it as plain text. Add the real word to whichever list actually covers your case — `privacy.fields` for the data's own field names, `privacy.words` for how you choose to name scenario variables.
+
+## Steps
+
+`bddkit steps list vault` prints them, in a project whose config loads the plugin. A field/value table's header must read exactly `field`, `value`.
+
+| Step | Effect |
+|---|---|
+| `I write vault secret "<path>" with:` | replaces the secret's data with a field/value table; sets `vault_secret_version` on a KV v2 mount |
+| `I patch vault secret "<path>" with:` | KV v2 merge-patch of a field/value table; fatal `input` on KV v1 |
+| `I delete vault secret "<path>"` | KV v1: deletes outright. KV v2: soft-deletes the latest version |
+| `I destroy vault secret "<path>"` | KV v2 only: removes the metadata and every version; fatal `input` on KV v1 |
+| `I read vault secret "<path>" field "<field>" into "<name>"` | reads one field into a scenario variable |
+| `I read vault secret "<path>" into "<name>"` | reads the whole secret, as a JSON object, into a scenario variable |
+| `vault secret "<path>" should exist` / `should not exist` | a soft-deleted version counts as absent |
+| `vault secret "<path>" field "<field>" should be "<value>"` | reads the secret again on every attempt |
+| `vault secret "<path>" should contain:` | the data contains the field/value table (loose match) |
+| `vault secret "<path>" should contain JSON:` / `should equal JSON:` | the data contains / equals the JSON of the doc string; matchers such as `@variableType` work |
+| `vault secret "<path>" should have version <n>` | KV v2 only; fatal `input` on KV v1 |
+| `vault secret "<path>" version <n> should contain:` | KV v2 only, this version's data (loose match); fatal `input` on KV v1 |
+
+Every assertion reads the server again on each attempt, so `I expect the next assertion to pass within 5 seconds` waits for a value someone else writes.
+
+### Logins
+
+The login itself has no step: it happens when the host initialises the instance (`eager_init`) and again, lazily, before a request once the lease is two thirds elapsed. `I use "<name>" vault` switches which already-live instance the next steps use; the KV steps above are what actually exercise whichever method that instance is configured with.
+
+- **`token`**: a ready token, never obtained by a login, so never revoked. Simplest for a server you fully control, but the token itself is a long-lived secret that has to be minted, stored and rotated by hand.
+- **`approle`**: `role_id` and `secret_id`. `secret_id` is also a stored secret, though a narrower-lived one than a raw token.
+- **`jwt`**: a JWT, validated against a static public key or an external issuer the method's role is configured for. **Use this one for CI**: `jwt_file` is read fresh on every login, so a CI provider's own workload-identity/OIDC token (fetched into a file, for example GitHub Actions' `ACTIONS_ID_TOKEN_REQUEST_URL` call, or GitLab's `id_tokens`, which arrives as an environment variable and fits `jwt: ${...}` just as well) needs no long-lived secret stored anywhere, and a token that rotates keeps working without a restart.
+- **`kubernetes`**: a service account token (`jwt_file`, defaulting to the in-cluster path), validated by the server's own call to the Kubernetes API (`TokenReview`) against `bound_service_account_names` / `_namespaces` of the role. This plugin never talks to Kubernetes itself.
+
+On a 403 from a KV request, past an already-successful login, the session confirms with `lookup-self` (which treats either a 401 or a 403 there as "dead") whether the token itself died or the request was simply refused; a dead token under `approle`, `jwt` or `kubernetes` gets exactly one fresh login and the request is retried once. `method: token` has nothing to re-obtain: the same check still runs, but it fails the request outright instead of retrying, naming a role-based method as the way out.
+
+## Examples
+
+`examples/vault.yaml` declares one instance per login method against the same server — `docker-compose.yml` starts Vault and OpenBao in dev mode plus a Smocker mock for the Kubernetes `TokenReview` call, and `examples/setup.sh` configures AppRole, JWT and Kubernetes on a freshly started server. Run every command below from the repository root: `jwt_file` in `examples/vault.yaml` is a path relative to the working directory, not to the config file.
+
+```sh
+docker compose up --wait vault smocker
+./examples/setup.sh http://127.0.0.1:8200 http://127.0.0.1:8082
+bddkit run --config examples/vault.yaml
+```
+
+Against OpenBao instead (same examples, same `bddkit run` invocation, a different address):
+
+```sh
+docker compose up --wait openbao smocker
+./examples/setup.sh http://127.0.0.1:8300 http://127.0.0.1:8082
+BDDKIT_VAULT_ADDR=http://127.0.0.1:8300 BDDKIT_VAULT_PROVIDER=openbao \
+  bddkit run --config examples/vault.yaml
+```
+
+`examples/features/kv.feature` runs every KV step and assertion; `examples/features/login.feature` runs one write and one read under each of `approle`, `jwt` and `kubernetes`, proving the login itself produced a token the server accepted. CI runs both files against the latest and the previous minor of each server.

@@ -1,0 +1,60 @@
+# Dev-mode Vault and OpenBao, plus a Smocker mock for the Kubernetes
+# TokenReview call the server itself makes (no real cluster). The CI matrix
+# pairs the latest and previous minor of each server: {VAULT_IMAGE=2.2.2,
+# OPENBAO_IMAGE=2.7.3} and {VAULT_IMAGE=2.1.2, OPENBAO_IMAGE=2.6.6}; the
+# defaults below are the latest pair, for local use.
+#
+# VAULT_DEV_LISTEN_ADDRESS / BAO_DEV_LISTEN_ADDRESS pin dev mode's listen
+# address explicitly, rather than relying on whatever each image's own
+# default is. The root token is fixed so `setup.sh` and the examples can use
+# it without parsing dev-mode's log line. Host ports bind to 127.0.0.1 only:
+# an unsealed server with a well-known root token has no business answering
+# on the LAN.
+services:
+  vault:
+    image: hashicorp/vault:${VAULT_IMAGE:-2.2.2}
+    environment:
+      VAULT_DEV_ROOT_TOKEN_ID: dev-only-token
+      VAULT_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+    cap_add:
+      - IPC_LOCK
+    ports:
+      - "127.0.0.1:8200:8200"
+    healthcheck:
+      # Dev mode is already unsealed; `vault status` exits 0 once the API answers.
+      test: ["CMD", "vault", "status", "-address=http://127.0.0.1:8200"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  openbao:
+    image: openbao/openbao:${OPENBAO_IMAGE:-2.7.3}
+    environment:
+      BAO_DEV_ROOT_TOKEN_ID: dev-only-token
+      BAO_DEV_LISTEN_ADDRESS: 0.0.0.0:8200
+    cap_add:
+      - IPC_LOCK
+    ports:
+      - "127.0.0.1:8300:8200"
+    healthcheck:
+      test: ["CMD", "bao", "status", "-address=http://127.0.0.1:8200"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
+
+  # Answers the Kubernetes auth backend's TokenReview call. Vault/OpenBao call
+  # it from inside the compose network, so `kubernetes_host` in `setup.sh`
+  # names this service, not 127.0.0.1. The mock accepts any bearer token and
+  # reports the fixed service account the role in `setup.sh` expects. Only
+  # the admin API (8081) is published: the mock port (8080) is reached by
+  # Vault/OpenBao over the compose network as `smocker:8080`, never from the
+  # host.
+  smocker:
+    image: thiht/smocker:0.18.5
+    ports:
+      - "127.0.0.1:8082:8081"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8081/version"]
+      interval: 2s
+      timeout: 3s
+      retries: 30
