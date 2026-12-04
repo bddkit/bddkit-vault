@@ -201,7 +201,7 @@ fn ensure_renews_once_the_lease_drops_below_a_third() {
     let session = Session::new();
     session.init(&cfg, &http, &clock).expect("login");
     clock.set(Duration::from_secs(21)); // 30s lease, 2/3 gone
-    let token = session.ensure(&cfg, &http, &clock).expect("ensure");
+    let token = session.ensure(&cfg, &http, &clock, None).expect("ensure");
     assert_eq!(token, "s.tok-1", "renew keeps the same token");
     assert_eq!(stub.counts.renew.load(Ordering::SeqCst), 1);
     assert_eq!(stub.counts.login.load(Ordering::SeqCst), 1, "no re-login");
@@ -216,7 +216,7 @@ fn ensure_does_not_renew_before_two_thirds_of_the_lease_are_gone() {
     let session = Session::new();
     session.init(&cfg, &http, &clock).expect("login");
     clock.set(Duration::from_secs(11)); // 30s lease, well under 2/3 gone
-    let token = session.ensure(&cfg, &http, &clock).expect("ensure");
+    let token = session.ensure(&cfg, &http, &clock, None).expect("ensure");
     assert_eq!(token, "s.tok-1");
     assert_eq!(stub.counts.renew.load(Ordering::SeqCst), 0, "too early");
     assert_eq!(stub.counts.login.load(Ordering::SeqCst), 1);
@@ -249,7 +249,7 @@ fn eight_workers_on_an_expiring_token_cause_one_new_login() {
             let clock = FakeClock::new(Duration::from_secs(21));
             std::thread::spawn(move || {
                 barrier.wait();
-                session.ensure(&cfg, &http, &clock).expect("ensure")
+                session.ensure(&cfg, &http, &clock, None).expect("ensure")
             })
         })
         .collect();
@@ -272,7 +272,7 @@ fn a_403_of_a_live_token_causes_no_new_login() {
     let session = Session::new();
     session.init(&cfg, &http, &clock).expect("login");
     let result = session
-        .on_forbidden("s.tok-1", &cfg, &http, &clock)
+        .on_forbidden("s.tok-1", &cfg, &http, &clock, None)
         .expect("checked");
     assert_eq!(result, None, "a real refusal, not a dead token");
     assert_eq!(stub.counts.login.load(Ordering::SeqCst), 1);
@@ -288,7 +288,7 @@ fn a_403_of_a_dead_token_causes_exactly_one_new_login() {
     session.init(&cfg, &http, &clock).expect("login");
     stub.token_alive.store(false, Ordering::SeqCst);
     let result = session
-        .on_forbidden("s.tok-1", &cfg, &http, &clock)
+        .on_forbidden("s.tok-1", &cfg, &http, &clock, None)
         .expect("checked");
     assert_eq!(
         result,
@@ -308,13 +308,13 @@ fn two_403s_of_the_same_already_replaced_token_cause_only_one_login() {
     session.init(&cfg, &http, &clock).expect("login"); // s.tok-1
     stub.token_alive.store(false, Ordering::SeqCst);
     let first = session
-        .on_forbidden("s.tok-1", &cfg, &http, &clock)
+        .on_forbidden("s.tok-1", &cfg, &http, &clock, None)
         .expect("checked");
     assert_eq!(first, Some("s.tok-2".to_string()));
     // A second caller that also used the now-stale "s.tok-1": the
     // session already moved on, so this must not cost a second login.
     let second = session
-        .on_forbidden("s.tok-1", &cfg, &http, &clock)
+        .on_forbidden("s.tok-1", &cfg, &http, &clock, None)
         .expect("checked");
     assert_eq!(second, Some("s.tok-2".to_string()));
     assert_eq!(
@@ -334,7 +334,7 @@ fn a_403_caused_by_a_server_error_is_not_treated_as_a_dead_token() {
     session.init(&cfg, &http, &clock).expect("login");
     stub.lookup_down.store(true, Ordering::SeqCst);
     let error = session
-        .on_forbidden("s.tok-1", &cfg, &http, &clock)
+        .on_forbidden("s.tok-1", &cfg, &http, &clock, None)
         .unwrap_err();
     assert!(
         error.message().contains("sealed") || error.message().contains("503"),
@@ -364,7 +364,7 @@ fn ensure_logs_in_again_when_the_lease_is_not_renewable() {
     let session = Session::new();
     session.init(&cfg, &http, &clock).expect("login"); // s.tok-1
     clock.set(Duration::from_secs(21)); // 2/3 of a 30s lease gone
-    let token = session.ensure(&cfg, &http, &clock).expect("ensure");
+    let token = session.ensure(&cfg, &http, &clock, None).expect("ensure");
     assert_eq!(token, "s.tok-2", "logged in again, not renewed");
     assert_eq!(stub.counts.renew.load(Ordering::SeqCst), 0, "never tried");
     assert_eq!(stub.counts.login.load(Ordering::SeqCst), 2);
@@ -395,7 +395,7 @@ fn jwt_file_is_re_read_on_every_login() {
     std::fs::write(&jwt_file, "second-jwt\n").expect("rewrite");
     stub.token_alive.store(false, Ordering::SeqCst);
     session
-        .on_forbidden("s.tok-1", &cfg, &http, &clock)
+        .on_forbidden("s.tok-1", &cfg, &http, &clock, None)
         .expect("re-login");
     assert_eq!(
         *stub.last_jwt.lock().unwrap(),
@@ -414,7 +414,7 @@ fn a_dead_method_token_token_fails_with_no_new_login_possible() {
     session.init(&cfg, &http, &clock).expect("lookup");
     stub.token_alive.store(false, Ordering::SeqCst);
     let error = session
-        .on_forbidden("dev-only-token", &cfg, &http, &clock)
+        .on_forbidden("dev-only-token", &cfg, &http, &clock, None)
         .unwrap_err();
     assert!(
         error.message().contains("expired or was revoked"),
@@ -454,7 +454,7 @@ fn ensure_after_revoke_errors_instead_of_logging_in_on_a_closed_session() {
     let session = Session::new();
     session.init(&cfg, &http, &clock).expect("login");
     session.revoke(&cfg, &http).expect("revoke");
-    let error = session.ensure(&cfg, &http, &clock).unwrap_err();
+    let error = session.ensure(&cfg, &http, &clock, None).unwrap_err();
     assert!(error.message().contains("closed"), "{}", error.message());
     assert_eq!(
         stub.counts.login.load(Ordering::SeqCst),
@@ -482,6 +482,6 @@ fn a_short_renewal_against_max_ttl_triggers_a_fresh_login_instead() {
         obtained: Duration::ZERO,
         from_login: true,
     };
-    let lease = renew_or_relogin(&cfg, &http, &clock, &current).expect("fresh login");
+    let lease = renew_or_relogin(&cfg, &http, &clock, &current, None).expect("fresh login");
     assert_eq!(lease.token, "s.tok-1", "logged in again, not renewed");
 }

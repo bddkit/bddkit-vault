@@ -1,344 +1,15 @@
-//! KV steps, against a tiny in-memory Vault stub (same pattern as
-//! `login.rs`'s axum stub): enough of `sys/internal/ui/mounts`, KV v1 and
-//! KV v2 to exercise the preflight, the CRUD actions and the assertions
-//! without a real server.
+//! KV steps, against the in-memory Vault stub in `test_stub.rs` (same
+//! pattern as `login.rs`'s axum stub): enough of `sys/internal/ui/mounts`,
+//! KV v1 and KV v2 to exercise the preflight, the CRUD actions and the
+//! assertions without a real server.
 
-use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
+use std::sync::atomic::Ordering;
 
-use axum::extract::{Path, Query, State};
-use axum::http::StatusCode;
-use axum::routing::{delete, get, post};
-use axum::{Json, Router};
 use serde_json::{Value, json};
 
-use crate::clock::FakeClock;
-use crate::config::VaultConfig;
-use crate::kv::{Ctx, MountCache};
-use crate::login::{Session, build_client};
 use crate::reply;
 use crate::steps::{self, Request};
-
-struct Store {
-    /// KV v2 "secret" mount: `rest -> versions`, `None` a soft-deleted one.
-    secret: Mutex<HashMap<String, Vec<Option<Value>>>>,
-    /// KV v1 "oldkv" mount: `rest -> data`.
-    oldkv: Mutex<HashMap<String, Value>>,
-    mount_lookups: AtomicU32,
-    /// Whether the token this instance currently holds is still good
-    /// (`lookup-self` and every KV route answer by it), as in `login.rs`'s
-    /// stub: a test flips it to simulate a revoked token.
-    token_alive: AtomicBool,
-    /// Unconditional 403 on the next KV write, independent of
-    /// `token_alive`: a live token's own real refusal.
-    refuse_write: AtomicBool,
-    logins: AtomicU32,
-    /// The content-type header `patch_v2` last received, so a test can
-    /// prove the KV layer sends a merge-patch, not a plain JSON PATCH.
-    last_patch_content_type: Mutex<Option<String>>,
-}
-
-impl Default for Store {
-    fn default() -> Self {
-        Self {
-            secret: Mutex::default(),
-            oldkv: Mutex::default(),
-            mount_lookups: AtomicU32::new(0),
-            token_alive: AtomicBool::new(true),
-            refuse_write: AtomicBool::new(false),
-            logins: AtomicU32::new(0),
-            last_patch_content_type: Mutex::new(None),
-        }
-    }
-}
-
-fn spawn_stub() -> (String, Arc<Store>) {
-    let store = Arc::new(Store::default());
-    let app_store = Arc::clone(&store);
-    let app = Router::new()
-        .route("/v1/auth/token/lookup-self", get(lookup_self))
-        .route("/v1/auth/approle/login", post(approle_login))
-        .route("/v1/sys/internal/ui/mounts/{*path}", get(mounts))
-        .route(
-            "/v1/secret/data/{*rest}",
-            get(read_v2)
-                .post(write_v2)
-                .patch(patch_v2)
-                .delete(delete_v2),
-        )
-        .route("/v1/secret/metadata/{*rest}", delete(destroy_v2))
-        .route(
-            "/v1/oldkv/{*rest}",
-            get(read_v1).post(write_v1).delete(delete_v1),
-        )
-        .with_state(app_store);
-    let (tx, rx) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let runtime = tokio::runtime::Runtime::new().expect("tokio runtime");
-        runtime.block_on(async move {
-            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
-                .await
-                .expect("bind");
-            tx.send(listener.local_addr().expect("addr"))
-                .expect("send addr");
-            axum::serve(listener, app).await.expect("serve");
-        });
-    });
-    let addr: std::net::SocketAddr = rx.recv().expect("addr");
-    (format!("http://{addr}"), store)
-}
-
-async fn lookup_self(State(store): State<Arc<Store>>) -> (StatusCode, Json<Value>) {
-    if store.token_alive.load(Ordering::SeqCst) {
-        (
-            StatusCode::OK,
-            Json(json!({"data": {"ttl": 30, "renewable": false}})),
-        )
-    } else {
-        (
-            StatusCode::FORBIDDEN,
-            Json(json!({"errors": ["permission denied"]})),
-        )
-    }
-}
-
-/// A fresh login always revives the token (as `login.rs`'s stub): the
-/// dead-token check that follows a 403 must find a live one again.
-async fn approle_login(State(store): State<Arc<Store>>) -> Json<Value> {
-    let n = store.logins.fetch_add(1, Ordering::SeqCst) + 1;
-    store.token_alive.store(true, Ordering::SeqCst);
-    Json(json!({
-        "auth": {"client_token": format!("s.tok-{n}"), "lease_duration": 30, "renewable": true},
-    }))
-}
-
-async fn mounts(
-    Path(path): Path<String>,
-    State(store): State<Arc<Store>>,
-) -> (StatusCode, Json<Value>) {
-    store.mount_lookups.fetch_add(1, Ordering::SeqCst);
-    if path == "secret" || path.starts_with("secret/") {
-        (
-            StatusCode::OK,
-            Json(json!({"data": {"path": "secret/", "options": {"version": "2"}}})),
-        )
-    } else if path == "oldkv" || path.starts_with("oldkv/") {
-        (
-            StatusCode::OK,
-            Json(json!({"data": {"path": "oldkv/", "options": {"version": "1"}}})),
-        )
-    } else {
-        (
-            StatusCode::NOT_FOUND,
-            Json(json!({"errors": ["no matching mount"]})),
-        )
-    }
-}
-
-fn lock(
-    m: &Mutex<HashMap<String, Vec<Option<Value>>>>,
-) -> std::sync::MutexGuard<'_, HashMap<String, Vec<Option<Value>>>> {
-    m.lock().unwrap_or_else(PoisonError::into_inner)
-}
-
-async fn write_v2(
-    Path(rest): Path<String>,
-    State(store): State<Arc<Store>>,
-    Json(body): Json<Value>,
-) -> (StatusCode, Json<Value>) {
-    if store.refuse_write.load(Ordering::SeqCst) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"errors": ["permission denied"]})),
-        );
-    }
-    if !store.token_alive.load(Ordering::SeqCst) {
-        return (
-            StatusCode::FORBIDDEN,
-            Json(json!({"errors": ["permission denied"]})),
-        );
-    }
-    let mut map = lock(&store.secret);
-    let versions = map.entry(rest).or_default();
-    versions.push(Some(body["data"].clone()));
-    (
-        StatusCode::OK,
-        Json(json!({"data": {"version": versions.len()}})),
-    )
-}
-
-async fn patch_v2(
-    Path(rest): Path<String>,
-    State(store): State<Arc<Store>>,
-    headers: axum::http::HeaderMap,
-    Json(body): Json<Value>,
-) -> (StatusCode, Json<Value>) {
-    *store
-        .last_patch_content_type
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner) = headers
-        .get(axum::http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .map(str::to_string);
-    let mut map = lock(&store.secret);
-    let versions = map.entry(rest).or_default();
-    let Some(Value::Object(mut merged)) = versions.last().cloned().flatten() else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"errors": ["nothing to patch"]})),
-        );
-    };
-    if let Value::Object(patch) = &body["data"] {
-        for (k, v) in patch {
-            merged.insert(k.clone(), v.clone());
-        }
-    }
-    versions.push(Some(Value::Object(merged)));
-    (
-        StatusCode::OK,
-        Json(json!({"data": {"version": versions.len()}})),
-    )
-}
-
-async fn read_v2(
-    Path(rest): Path<String>,
-    Query(q): Query<HashMap<String, String>>,
-    State(store): State<Arc<Store>>,
-) -> (StatusCode, Json<Value>) {
-    let map = lock(&store.secret);
-    let Some(versions) = map.get(&rest) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"errors": ["no such secret"]})),
-        );
-    };
-    let index = q
-        .get("version")
-        .and_then(|v| v.parse::<usize>().ok())
-        .unwrap_or(versions.len());
-    // Vault answers 404 for a version that was never written, soft-deleted
-    // or destroyed alike; this is the behaviour `kv::get` relies on.
-    let Some(Some(data)) = index.checked_sub(1).and_then(|i| versions.get(i)) else {
-        return (
-            StatusCode::NOT_FOUND,
-            Json(json!({"errors": ["version deleted or missing"]})),
-        );
-    };
-    (
-        StatusCode::OK,
-        Json(json!({"data": {"data": data, "metadata": {"version": index}}})),
-    )
-}
-
-async fn delete_v2(Path(rest): Path<String>, State(store): State<Arc<Store>>) -> StatusCode {
-    if let Some(versions) = lock(&store.secret).get_mut(&rest)
-        && let Some(last) = versions.last_mut()
-    {
-        *last = None;
-    }
-    StatusCode::NO_CONTENT
-}
-
-async fn destroy_v2(Path(rest): Path<String>, State(store): State<Arc<Store>>) -> StatusCode {
-    lock(&store.secret).remove(&rest);
-    StatusCode::NO_CONTENT
-}
-
-async fn write_v1(
-    Path(rest): Path<String>,
-    State(store): State<Arc<Store>>,
-    Json(body): Json<Value>,
-) -> StatusCode {
-    store
-        .oldkv
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(rest, body);
-    StatusCode::NO_CONTENT
-}
-
-async fn read_v1(
-    Path(rest): Path<String>,
-    State(store): State<Arc<Store>>,
-) -> (StatusCode, Json<Value>) {
-    match store
-        .oldkv
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&rest)
-    {
-        Some(data) => (StatusCode::OK, Json(json!({"data": data}))),
-        None => (
-            StatusCode::NOT_FOUND,
-            Json(json!({"errors": ["no such secret"]})),
-        ),
-    }
-}
-
-async fn delete_v1(Path(rest): Path<String>, State(store): State<Arc<Store>>) -> StatusCode {
-    store
-        .oldkv
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .remove(&rest);
-    StatusCode::NO_CONTENT
-}
-
-struct Harness {
-    cfg: VaultConfig,
-    http: reqwest::Client,
-    session: Session,
-    clock: FakeClock,
-    mounts: MountCache,
-}
-
-impl Harness {
-    fn new(address: &str) -> Self {
-        Self::with_config(&json!({
-            "address": address,
-            "method": "token",
-            "token": "dev-only-token",
-        }))
-    }
-
-    /// A role-based login, the one case where a dead token can be replaced
-    /// by a fresh login (`method: token` cannot, per `login.rs`).
-    fn new_approle(address: &str) -> Self {
-        Self::with_config(&json!({
-            "address": address,
-            "method": "approle",
-            "role_id": "r",
-            "secret_id": "s",
-        }))
-    }
-
-    fn with_config(config: &Value) -> Self {
-        let cfg = VaultConfig::parse(config).expect("valid config");
-        let http = build_client(&cfg).expect("http client");
-        let session = Session::new();
-        let clock = FakeClock::new(Duration::ZERO);
-        session.init(&cfg, &http, &clock).expect("login");
-        Self {
-            cfg,
-            http,
-            session,
-            clock,
-            mounts: MountCache::new(),
-        }
-    }
-
-    fn ctx(&self) -> Ctx<'_> {
-        Ctx {
-            cfg: &self.cfg,
-            http: &self.http,
-            session: &self.session,
-            clock: &self.clock,
-            mounts: &self.mounts,
-        }
-    }
-}
+use crate::test_stub::{Harness, spawn_stub};
 
 fn request(args: &[&str], table: Option<&[&[&str]]>, docstring: Option<&str>) -> Request {
     Request {
@@ -355,6 +26,13 @@ fn request(args: &[&str], table: Option<&[&[&str]]>, docstring: Option<&str>) ->
             debug: false,
         },
     }
+}
+
+/// Like `request`, but with "I am in debug mode" active.
+fn debug_request(args: &[&str], table: Option<&[&[&str]]>, docstring: Option<&str>) -> Request {
+    let mut req = request(args, table, docstring);
+    req.ctx.debug = true;
+    req
 }
 
 fn status(raw: &str) -> Value {
@@ -634,17 +312,20 @@ fn reading_a_field_the_secret_does_not_have_is_fatal() {
         &request(&["secret/app/v", "missing", "out"], None, None),
     ));
     assert_eq!(reply["status"], "fatal", "{reply}");
+    assert_eq!(reply["class"], "input", "{reply}");
     assert!(reply["error"].as_str().expect("error").contains("missing"));
 }
 
 #[test]
-fn a_preflight_with_no_listener_is_not_classed_as_input() {
+fn a_preflight_with_no_listener_on_an_assertion_is_not_yet_transport() {
     // The session logs in against a real stub, as every harness does; the
     // address is then pointed at nothing before the one call under test, so
     // the mount preflight itself fails as a transport error, not as a bad
     // path. `class: input` is reserved for an error this module finds
     // itself (a path under no mount) or a server refusal, never for
-    // "nothing answered".
+    // "nothing answered". On an assertion (step 6, `should exist`) it polls
+    // again rather than failing the scenario outright: a server that comes
+    // back up must still be given the chance.
     let (address, _store) = spawn_stub();
     let mut harness = Harness::new(&address);
     harness.cfg.address = "http://127.0.0.1:1".to_string();
@@ -654,8 +335,30 @@ fn a_preflight_with_no_listener_is_not_classed_as_input() {
         6,
         &request(&["secret/app/unreachable"], None, None),
     ));
+    assert_eq!(reply["status"], "not_yet", "{reply}");
+    assert_eq!(reply["class"], "transport", "{reply}");
+}
+
+#[test]
+fn a_preflight_with_no_listener_on_an_action_is_fatal_transport() {
+    // The same unreachable preflight, on an action (step 0, `write`)
+    // instead of an assertion: there is nothing to poll, so it is terminal
+    // at once.
+    let (address, _store) = spawn_stub();
+    let mut harness = Harness::new(&address);
+    harness.cfg.address = "http://127.0.0.1:1".to_string();
+    let ctx = harness.ctx();
+    let reply = status(&steps::route(
+        &ctx,
+        0,
+        &request(
+            &["secret/app/unreachable"],
+            Some(&[&["field", "value"], &["a", "b"]]),
+            None,
+        ),
+    ));
     assert_eq!(reply["status"], "fatal", "{reply}");
-    assert_ne!(reply["class"], "input", "{reply}");
+    assert_eq!(reply["class"], "transport", "{reply}");
 }
 
 #[test]
@@ -676,6 +379,100 @@ fn a_live_tokens_write_refusal_is_class_input() {
     ));
     assert_eq!(reply["status"], "fatal", "{reply}");
     assert_eq!(reply["class"], "input", "{reply}");
+
+    // Every request made is its own diagnostic (the issue's own words):
+    // the mount preflight's GET, then the write's own POST — the last
+    // entry, the one the failure is actually about. Never a reconstruction:
+    // the KV v2 data path actually written to, the token actually sent (so
+    // `--reveal` controls it, not this plugin), and the server's own
+    // response body — never the step's own formatted `error` message.
+    let diagnostics = reply["diagnostics"].as_array().expect("diagnostics");
+    assert_eq!(diagnostics.len(), 2, "{reply}");
+    let diag = diagnostics.last().expect("last diagnostic");
+    assert_eq!(diag["kind"], "http", "{reply}");
+    assert_eq!(diag["content"]["method"], "POST", "{reply}");
+    assert!(
+        diag["content"]["url"]
+            .as_str()
+            .expect("url")
+            .ends_with("/v1/secret/data/app/refused"),
+        "{reply}"
+    );
+    assert_eq!(diag["content"]["status"], 403, "{reply}");
+    assert_eq!(
+        diag["content"]["response"]["body"], r#"{"errors":["permission denied"]}"#,
+        "{reply}"
+    );
+    assert_eq!(
+        diag["content"]["sensitive_headers"][0], "X-Vault-Token",
+        "{reply}"
+    );
+    let headers = diag["content"]["request"]["headers"]
+        .as_array()
+        .expect("headers");
+    assert!(
+        headers
+            .iter()
+            .any(|h| h[0] == "X-Vault-Token"
+                && h[1] == harness.cfg.token.clone().unwrap_or_default()),
+        "the real token sent on the wire, not a placeholder: {reply}"
+    );
+}
+
+#[test]
+fn debug_mode_prints_a_successful_writes_exchange_as_output() {
+    // "I am in debug mode", a step that succeeds: `passed`/`passed_with`
+    // carry no exchange of their own, so without `route`'s own recorder
+    // there would be nothing to show — the issue's own debug requirement
+    // would be silently empty for every step that never fails.
+    let (address, _store) = spawn_stub();
+    let harness = Harness::new(&address);
+    let ctx = harness.ctx();
+
+    let reply = status(&steps::route(
+        &ctx,
+        0,
+        &debug_request(
+            &["secret/app/seen"],
+            Some(&[&["field", "value"], &["a", "1"]]),
+            None,
+        ),
+    ));
+    assert_eq!(reply["status"], "passed", "{reply}");
+    let output = reply["output"].as_array().expect("output");
+    assert!(!output.is_empty(), "{reply}");
+    let headers_item = output
+        .iter()
+        .find(|item| {
+            item.get("headers").is_some()
+                && item["title"]
+                    .as_str()
+                    .is_some_and(|t| t.contains("/v1/secret/data/app/seen"))
+        })
+        .unwrap_or_else(|| panic!("no headers item for the write itself: {reply}"));
+    assert_eq!(
+        headers_item["sensitive_headers"][0], "X-Vault-Token",
+        "{reply}"
+    );
+}
+
+#[test]
+fn without_debug_mode_a_passed_reply_has_no_output_field() {
+    let (address, _store) = spawn_stub();
+    let harness = Harness::new(&address);
+    let ctx = harness.ctx();
+
+    let reply = status(&steps::route(
+        &ctx,
+        0,
+        &request(
+            &["secret/app/quiet"],
+            Some(&[&["field", "value"], &["a", "1"]]),
+            None,
+        ),
+    ));
+    assert_eq!(reply["status"], "passed", "{reply}");
+    assert!(reply.get("output").is_none(), "{reply}");
 }
 
 #[test]
@@ -701,6 +498,50 @@ fn a_dead_token_logs_in_again_once_and_the_write_then_succeeds() {
         2,
         "exactly one re-login, on the dead token"
     );
+}
+
+/// The issue's own words: "a login request body carries the field names
+/// without values" and "the token header and the login body values never
+/// appear in a diagnostic". `Harness::new_approle`'s credentials are
+/// distinctive (not "r"/"s") so a `!contains` check on them is not
+/// vacuous. In debug mode, so `output` is checked too, not only
+/// `diagnostics`.
+#[test]
+fn a_dead_tokens_relogin_never_shows_its_own_credentials() {
+    let (address, store) = spawn_stub();
+    let harness = Harness::new_approle(&address);
+    let ctx = harness.ctx();
+
+    store.token_alive.store(false, Ordering::SeqCst);
+    let reply = steps::route(
+        &ctx,
+        0,
+        &debug_request(
+            &["secret/app/relogged"],
+            Some(&[&["field", "value"], &["a", "1"]]),
+            None,
+        ),
+    );
+    let parsed = status(&reply);
+    assert_eq!(parsed["status"], "passed", "{parsed}");
+
+    assert!(
+        !reply.contains("role-id-visible-0001") && !reply.contains("secret-id-hidden-0001"),
+        "the raw reply must never carry either credential: {reply}"
+    );
+
+    // The real request `login::request_json` made for the login, found by
+    // its own URL: its body is the field names only, every value null.
+    let recorded = ctx.recorded.borrow();
+    let login_exchange = recorded
+        .iter()
+        .find(|e| e.url.ends_with("/v1/auth/approle/login"))
+        .expect("the login exchange is recorded");
+    let body: Value =
+        serde_json::from_str(login_exchange.request_body.as_deref().expect("login body"))
+            .expect("login body is JSON");
+    assert_eq!(body["role_id"], Value::Null, "{body}");
+    assert_eq!(body["secret_id"], Value::Null, "{body}");
 }
 
 #[test]
@@ -756,4 +597,98 @@ fn step_count_matches_the_spec_array() {
     let specs = steps::spec_json();
     let array = specs.as_array().expect("array");
     assert_eq!(array.len(), 14, "steps::STEP_COUNT must track this");
+}
+
+/// The table the issue asks for: every `(status or transport, step kind)`
+/// pair this plugin can see, mapped to the `(status, class)` it must
+/// produce. `classify` is the one function every call site builds its
+/// reply on, so this pins the mapping once rather than once per call site.
+#[test]
+fn status_and_step_kind_classify_as_the_epic_names_them() {
+    let ctx = reply::Ctx {
+        artifacts_dir: String::new(),
+        workspace_dir: String::new(),
+        debug: false,
+    };
+    let cases: &[(crate::kv::KvError, bool, &str, Option<&str>)] = &[
+        // Server refusals the epic names `input`, on an action.
+        (
+            crate::kv::KvError::Status(400, "bad".into()),
+            false,
+            "fatal",
+            Some("input"),
+        ),
+        (
+            crate::kv::KvError::Status(403, "denied".into()),
+            false,
+            "fatal",
+            Some("input"),
+        ),
+        (
+            crate::kv::KvError::Status(404, "missing".into()),
+            false,
+            "fatal",
+            Some("input"),
+        ),
+        (
+            crate::kv::KvError::Status(405, "method".into()),
+            false,
+            "fatal",
+            Some("input"),
+        ),
+        // The same refusals on an assertion: still terminal, never polled.
+        (
+            crate::kv::KvError::Status(403, "denied".into()),
+            true,
+            "fatal",
+            Some("input"),
+        ),
+        // No connection, a TLS error, a timeout or a 503: `transport`,
+        // `not_yet` on an assertion, `fatal` on an action.
+        (
+            crate::kv::KvError::Transport("no connection".into()),
+            false,
+            "fatal",
+            Some("transport"),
+        ),
+        (
+            crate::kv::KvError::Transport("the server is sealed".into()),
+            true,
+            "not_yet",
+            Some("transport"),
+        ),
+        // This module's own finding (a path under no mount) is `input`
+        // regardless of step kind.
+        (
+            crate::kv::KvError::Input("not under any mount".into()),
+            true,
+            "fatal",
+            Some("input"),
+        ),
+        // Anything else (a malformed reply) stays the plugin default.
+        (
+            crate::kv::KvError::Other("malformed JSON reply".into()),
+            false,
+            "fatal",
+            None,
+        ),
+        (
+            crate::kv::KvError::Other("malformed JSON reply".into()),
+            true,
+            "fatal",
+            None,
+        ),
+    ];
+    for (error, is_assertion, want_status, want_class) in cases {
+        let raw = steps::classify(error, *is_assertion)("boom", None, &json!([]), &ctx);
+        let reply = status(&raw);
+        assert_eq!(
+            reply["status"], *want_status,
+            "{error:?} is_assertion={is_assertion}: {reply}"
+        );
+        match want_class {
+            Some(class) => assert_eq!(reply["class"], *class, "{error:?}: {reply}"),
+            None => assert!(reply.get("class").is_none(), "{error:?}: {reply}"),
+        }
+    }
 }

@@ -151,33 +151,51 @@ fn table_to_object(table: Option<&[Vec<String>]>) -> Result<Value, String> {
     Ok(Value::Object(obj))
 }
 
-/// An exchange only for a status the server actually answered with; a
-/// transport failure (`KvError::Other`) has no status and no body worth
-/// showing beyond the message already in `error`.
-fn exchange_for(located: &Located, verb: &str, error: &KvError) -> Option<Exchange> {
-    let KvError::Status(status, body) = error else {
-        return None;
-    };
-    Some(Exchange {
-        title: format!("{verb} {}/{}", located.mount, located.rest),
-        url: format!("{}/{}", located.mount, located.rest),
-        status: *status,
-        body: body.clone(),
-    })
+/// The one `reply::` function to build with, for a failed KV call of this
+/// step kind: `input` for the statuses the epic names (400, a 403 that
+/// survived the dead-token check, 404, 405), `transport` for no connection,
+/// a TLS error, a timeout or a 503 (sealed, standby) — `not_yet` on an
+/// assertion, which may still see the server recover by the next poll,
+/// `fatal` on an action, which has nothing to poll — and plain `fatal` for
+/// anything else (a malformed reply). The three call sites that turn a
+/// `KvError` into a reply (`kv_failed`,
+/// `kv_error_reply`, for the mount preflight's own errors) all build on
+/// this, so a status's class cannot drift between them. A table test pins
+/// every `(status or transport, step kind) -> (status, class)` pair.
+fn classify(error: &KvError, is_assertion: bool) -> ReplyFn {
+    if error.is_input() {
+        reply::fatal_input
+    } else if error.is_transport() {
+        if is_assertion {
+            reply::not_yet_transport
+        } else {
+            reply::fatal_transport
+        }
+    } else {
+        reply::fatal
+    }
 }
 
-/// An action's reply to a failed KV call: `input` for the statuses the epic
-/// names (400, a 403 that survived the dead-token check, 404, 405), plain
-/// `fatal` for anything else (a transport failure, a malformed reply).
-/// `scan` is whatever data the action sent or read before the failure (the
-/// table of a write or a patch): it must be registered on every status, not
-/// only on success.
-fn action_failed(
+type ReplyFn = fn(&str, Option<&Exchange>, &Value, &reply::Ctx) -> String;
+
+/// A failed KV call's reply, for an action (`is_assertion: false`, `fatal`
+/// on `transport`) and an assertion (`is_assertion: true`, `not_yet` on
+/// `transport` instead — a sealed or unreachable server may still answer
+/// by the next poll) alike. `scan` is whatever data the step sent or read
+/// before the failure (the table of a write or a patch): it must be
+/// registered on every status, not only on success. The exchange named
+/// here is `ctx.recorded`'s last entry — the real headers, body, status
+/// and response of the call that actually failed, never rebuilt
+/// afterwards — the one `route`'s own `with_recorded_evidence` keeps in
+/// the console dump once it replaces `diagnostics` with every exchange.
+fn kv_failed(
+    ctx: &Ctx,
     located: &Located,
     verb: &str,
     error: &KvError,
+    is_assertion: bool,
     scan: &Value,
-    ctx: &reply::Ctx,
+    reply_ctx: &reply::Ctx,
 ) -> String {
     let message = format!(
         "{verb} {}/{} failed: {}",
@@ -185,12 +203,8 @@ fn action_failed(
         located.rest,
         error.message()
     );
-    let exchange = exchange_for(located, verb, error);
-    if error.is_input() {
-        reply::fatal_input(&message, exchange, scan, ctx)
-    } else {
-        reply::fatal(&message, exchange, scan, ctx)
-    }
+    let exchange = ctx.recorded.borrow().last().cloned();
+    classify(error, is_assertion)(&message, exchange.as_ref(), scan, reply_ctx)
 }
 
 fn write_secret(ctx: &Ctx, located: &Located, request: &Request) -> Result<String, String> {
@@ -206,10 +220,12 @@ fn write_secret(ctx: &Ctx, located: &Located, request: &Request) -> Result<Strin
             }
             Ok(reply::passed_with(&Value::Object(vars), &scan_of(&data)))
         }
-        Err(error) => Ok(action_failed(
+        Err(error) => Ok(kv_failed(
+            ctx,
             located,
             "POST",
             &error,
+            false,
             &scan_of(&data),
             &request.ctx,
         )),
@@ -237,10 +253,12 @@ fn patch_secret(ctx: &Ctx, located: &Located, request: &Request) -> Result<Strin
             }
             Ok(reply::passed_with(&Value::Object(vars), &scan_of(&data)))
         }
-        Err(error) => Ok(action_failed(
+        Err(error) => Ok(kv_failed(
+            ctx,
             located,
             "PATCH",
             &error,
+            false,
             &scan_of(&data),
             &request.ctx,
         )),
@@ -250,7 +268,15 @@ fn patch_secret(ctx: &Ctx, located: &Located, request: &Request) -> Result<Strin
 fn delete_secret(ctx: &Ctx, located: &Located, request: &Request) -> String {
     match kv::delete(ctx, located) {
         Ok(()) => reply::passed(),
-        Err(error) => action_failed(located, "DELETE", &error, &json!([]), &request.ctx),
+        Err(error) => kv_failed(
+            ctx,
+            located,
+            "DELETE",
+            &error,
+            false,
+            &json!([]),
+            &request.ctx,
+        ),
     }
 }
 
@@ -265,7 +291,15 @@ fn destroy_secret(ctx: &Ctx, located: &Located, request: &Request) -> String {
     }
     match kv::destroy(ctx, located) {
         Ok(()) => reply::passed(),
-        Err(error) => action_failed(located, "DELETE", &error, &json!([]), &request.ctx),
+        Err(error) => kv_failed(
+            ctx,
+            located,
+            "DELETE",
+            &error,
+            false,
+            &json!([]),
+            &request.ctx,
+        ),
     }
 }
 
@@ -283,7 +317,13 @@ fn read_field(ctx: &Ctx, located: &Located, request: &Request) -> Result<String,
     match kv::get(ctx, located, None) {
         Ok(result) => {
             let Some(value) = result.data.get(field) else {
-                return Ok(reply::fatal(
+                // `class: input`: the field name is the step's own text, so
+                // a secret missing it is the same kind of wrong step as a
+                // path under no mount (`KvError::Input`), never something a
+                // retry fixes — unlike `field_should_be`'s `not_yet` below,
+                // which is an eventual assertion polling for a value that
+                // may still arrive.
+                return Ok(reply::fatal_input(
                     &format!("the secret has no field {field:?}"),
                     None,
                     &scan_of(&result.data),
@@ -293,10 +333,12 @@ fn read_field(ctx: &Ctx, located: &Located, request: &Request) -> Result<String,
             let scan = scan_of(&result.data);
             Ok(reply::passed_with(&json!({ name: scalar(value) }), &scan))
         }
-        Err(error) => Ok(action_failed(
+        Err(error) => Ok(kv_failed(
+            ctx,
             located,
             "GET",
             &error,
+            false,
             &json!([]),
             &request.ctx,
         )),
@@ -313,10 +355,12 @@ fn read_whole(ctx: &Ctx, located: &Located, request: &Request) -> Result<String,
                 &scan,
             ))
         }
-        Err(error) => Ok(action_failed(
+        Err(error) => Ok(kv_failed(
+            ctx,
             located,
             "GET",
             &error,
+            false,
             &json!([]),
             &request.ctx,
         )),
@@ -343,10 +387,12 @@ fn read_for_assertion(ctx: &Ctx, located: &Located, request: &Request) -> Found 
             &json!([]),
             &request.ctx,
         )),
-        Err(error) => Found::Reply(action_failed(
+        Err(error) => Found::Reply(kv_failed(
+            ctx,
             located,
             "GET",
             &error,
+            true,
             &json!([]),
             &request.ctx,
         )),
@@ -372,7 +418,7 @@ fn should_not_exist(ctx: &Ctx, located: &Located, request: &Request) -> String {
             &request.ctx,
         ),
         Err(error) if error.is_not_found() => reply::passed(),
-        Err(error) => action_failed(located, "GET", &error, &json!([]), &request.ctx),
+        Err(error) => kv_failed(ctx, located, "GET", &error, true, &json!([]), &request.ctx),
     }
 }
 
@@ -508,10 +554,12 @@ fn should_have_version(ctx: &Ctx, located: &Located, request: &Request) -> Resul
             &json!([]),
             &request.ctx,
         )),
-        Err(error) => Ok(action_failed(
+        Err(error) => Ok(kv_failed(
+            ctx,
             located,
             "GET",
             &error,
+            true,
             &json!([]),
             &request.ctx,
         )),
@@ -553,14 +601,24 @@ fn version_should_contain(
             &json!([]),
             &request.ctx,
         )),
-        Err(error) => Ok(action_failed(
+        Err(error) => Ok(kv_failed(
+            ctx,
             located,
             "GET",
             &error,
+            true,
             &json!([]),
             &request.ctx,
         )),
     }
+}
+
+/// Whether `step_index` is an assertion, read straight from `spec_json`'s
+/// own `kind` rather than a second table that could drift from it (the
+/// dispatch `match` in `route` is the only other place step identity
+/// matters, and it never needs this).
+fn step_is_assertion(step_index: u32) -> bool {
+    spec_json()[step_index as usize]["kind"] == "assertion"
 }
 
 /// `step_index` 0 is the first entry of `spec_json`'s array, as for every
@@ -568,13 +626,13 @@ fn version_should_contain(
 /// step's first argument is the path, and every one of them needs this.
 /// A failed KV call, outside an action's own "POST/PATCH/… failed" framing:
 /// `locate`'s own errors (a path under no mount) and anything `request`
-/// returns before an action-specific message would apply.
-fn kv_error_reply(error: &KvError, ctx: &reply::Ctx) -> String {
-    if error.is_input() {
-        reply::fatal_input(error.message(), None, &json!([]), ctx)
-    } else {
-        reply::fatal(error.message(), None, &json!([]), ctx)
-    }
+/// returns before an action-specific message would apply. `is_assertion`
+/// decides `not_yet`/`transport` vs `fatal`/`transport`: a mount lookup that
+/// cannot reach a sealed or unreachable server must poll like any other
+/// assertion failure, not kill the scenario before the first read even runs.
+fn kv_error_reply(kv: &Ctx, error: &KvError, is_assertion: bool, ctx: &reply::Ctx) -> String {
+    let exchange = kv.recorded.borrow().last().cloned();
+    classify(error, is_assertion)(error.message(), exchange.as_ref(), &json!([]), ctx)
 }
 
 pub fn route(ctx: &Ctx, step_index: u32, request: &Request) -> String {
@@ -592,7 +650,10 @@ pub fn route(ctx: &Ctx, step_index: u32, request: &Request) -> String {
     };
     let located = match kv::locate(ctx, path) {
         Ok(located) => located,
-        Err(error) => return kv_error_reply(&error, &request.ctx),
+        Err(error) => {
+            let reply = kv_error_reply(ctx, &error, step_is_assertion(step_index), &request.ctx);
+            return with_recorded_evidence(reply, ctx, request.ctx.debug);
+        }
     };
     let reply = match step_index {
         0 => write_secret(ctx, &located, request),
@@ -614,7 +675,51 @@ pub fn route(ctx: &Ctx, step_index: u32, request: &Request) -> String {
     // Everything past this point is this issue's own error (a bad table, a
     // malformed JSON doc string, a non-numeric version): the tester's input,
     // not the plugin's.
-    reply.unwrap_or_else(|error| reply::fatal_input(&error, None, &json!([]), &request.ctx))
+    let reply =
+        reply.unwrap_or_else(|error| reply::fatal_input(&error, None, &json!([]), &request.ctx));
+    with_recorded_evidence(reply, ctx, request.ctx.debug)
+}
+
+/// `ctx.recorded` has every exchange `kv::request` actually made during
+/// this one dispatch call — the mount preflight, a write, a 403 followed by
+/// a successful retry — in order, whatever the final status. The issue's
+/// own words: "every request is a structured http diagnostic" and "debug
+/// mode prints the same exchanges through output" — both plural, so this
+/// is the one place, on every status, that replaces whatever single
+/// exchange a step function's own reply already carried (`reply::fatal`/
+/// `not_yet`'s own `exchange` parameter, still the right one for a failed
+/// step's console dump) with the complete set: every exchange as a
+/// diagnostic (`in_dump: false` except the last, so the console dump still
+/// shows only the one the failure is actually about) and, in debug mode,
+/// every exchange as `output` too.
+fn with_recorded_evidence(reply: String, ctx: &Ctx, debug: bool) -> String {
+    let recorded = ctx.recorded.borrow();
+    if recorded.is_empty() {
+        return reply;
+    }
+    let Ok(mut value) = serde_json::from_str::<Value>(&reply) else {
+        return reply;
+    };
+    let last = recorded.len() - 1;
+    let diagnostics: Vec<Value> = recorded
+        .iter()
+        .enumerate()
+        .filter_map(|(i, exchange)| reply::diagnostic_of(exchange, i == last))
+        .collect();
+    value["diagnostics"] = json!(diagnostics);
+    if debug {
+        let output: Vec<Value> = recorded
+            .iter()
+            .flat_map(|exchange| {
+                reply::debug_output(exchange)
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .collect();
+        value["output"] = json!(output);
+    }
+    value.to_string()
 }
 
 #[cfg(test)]

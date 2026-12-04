@@ -10,7 +10,7 @@ use reqwest::{Method, StatusCode};
 use serde_json::Value;
 
 use crate::config::{Method as LoginMethod, VaultConfig};
-use crate::login::{RequestError, classify_connect_error, login_body, request_json, url};
+use crate::login::{Call, RequestError, classify_connect_error, login_body, request_json, url};
 use crate::provider::adapter;
 use crate::runtime::block_on;
 
@@ -96,12 +96,16 @@ async fn obtain_token(cfg: &VaultConfig, http: &reqwest::Client) -> Result<(Stri
     let body = login_body(cfg)?;
     let reply = request_json(
         http,
-        Method::POST,
-        url(cfg, &format!("auth/{}/login", cfg.auth_mount)),
-        cfg.namespace.as_deref(),
+        Call {
+            method: Method::POST,
+            url: url(cfg, &format!("auth/{}/login", cfg.auth_mount)),
+            namespace: cfg.namespace.as_deref(),
+            token: None,
+            body: Some(body),
+            content_type: "application/json",
+            shown_body: None,
+        },
         None,
-        Some(body),
-        "application/json",
     )
     .await
     .map_err(classify_response_error)?;
@@ -120,12 +124,16 @@ async fn lookup_self(
 ) -> Result<(u64, Value), String> {
     let reply = request_json(
         http,
-        Method::GET,
-        url(cfg, "auth/token/lookup-self"),
-        cfg.namespace.as_deref(),
-        Some(token),
+        Call {
+            method: Method::GET,
+            url: url(cfg, "auth/token/lookup-self"),
+            namespace: cfg.namespace.as_deref(),
+            token: Some(token),
+            body: None,
+            content_type: "application/json",
+            shown_body: None,
+        },
         None,
-        "application/json",
     )
     .await
     .map_err(classify_response_error)?;
@@ -166,12 +174,16 @@ async fn sys_health(cfg: &VaultConfig, http: &reqwest::Client) -> Result<(String
 async fn revoke(cfg: &VaultConfig, http: &reqwest::Client, token: &str) -> Result<(), String> {
     request_json(
         http,
-        Method::POST,
-        url(cfg, "auth/token/revoke-self"),
-        cfg.namespace.as_deref(),
-        Some(token),
+        Call {
+            method: Method::POST,
+            url: url(cfg, "auth/token/revoke-self"),
+            namespace: cfg.namespace.as_deref(),
+            token: Some(token),
+            body: None,
+            content_type: "application/json",
+            shown_body: None,
+        },
         None,
-        "application/json",
     )
     .await
     .map(|_| ())

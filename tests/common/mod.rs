@@ -92,13 +92,19 @@ pub fn bddkit(bin: &Path, args: &[&str]) -> Output {
 /// A config declaring `resources.vault` as `section`, over a feature that
 /// needs no resource, so every outcome comes from the instances.
 pub fn project(name: &str, section: &str) -> PathBuf {
-    let dir = std::env::temp_dir().join(format!("bddkit-vault-{name}-{}", std::process::id()));
-    std::fs::create_dir_all(dir.join("features")).expect("mkdir");
-    std::fs::write(
-        dir.join("features/only.feature"),
+    vault_project(
+        name,
+        section,
         "Feature: only\n  Scenario: one\n    Given set variable \"x\" to \"1\"\n",
     )
-    .expect("feature");
+}
+
+/// Like `project`, but with the feature's own text instead of the trivial
+/// `only.feature` — for a scenario that actually dispatches a KV step.
+pub fn vault_project(name: &str, section: &str, feature: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("bddkit-vault-{name}-{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("features")).expect("mkdir");
+    std::fs::write(dir.join("features/only.feature"), feature).expect("feature");
     let config = dir.join("cfg.yaml");
     std::fs::write(
         &config,
@@ -112,6 +118,34 @@ pub fn project(name: &str, section: &str) -> PathBuf {
     )
     .expect("config");
     config
+}
+
+/// `bddkit run --config <config> …args`: exit code, stdout and stderr.
+pub fn run(bin: &Path, config: &Path, args: &[&str]) -> (i32, String, String) {
+    let config = config.to_str().expect("UTF-8 path");
+    let mut all = vec!["run", "--config", config];
+    all.extend_from_slice(args);
+    let out = bddkit(bin, &all);
+    (
+        out.status.code().expect("exit code"),
+        String::from_utf8_lossy(&out.stdout).into_owned(),
+        String::from_utf8_lossy(&out.stderr).into_owned(),
+    )
+}
+
+/// The run with `--junit`: exit code, stdout and the report's text.
+pub fn run_with_junit(bin: &Path, config: &Path) -> (i32, String, String) {
+    let junit = config.with_file_name("junit.xml");
+    let (code, stdout, _) = run(
+        bin,
+        config,
+        &["--junit", junit.to_str().expect("UTF-8 path")],
+    );
+    (
+        code,
+        stdout,
+        std::fs::read_to_string(&junit).expect("junit report"),
+    )
 }
 
 /// Standard output and standard error as one string.

@@ -8,6 +8,7 @@
 //! refreshed, instead of racing it. No separate generation counter is
 //! needed for that reason.
 
+use std::cell::RefCell;
 use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
@@ -15,7 +16,13 @@ use serde_json::{Value, json};
 
 use crate::clock::Clock;
 use crate::config::{Method, VaultConfig};
+use crate::reply::Exchange;
 use crate::runtime::block_on;
+
+/// Where `request_json` appends the exchange it just made, when there is
+/// one to append to: `None` for `probe.rs`, `init` and a revoke — none of
+/// these is part of a KV dispatch's own `Ctx.recorded`.
+pub(crate) type Record<'a> = Option<&'a RefCell<Vec<Exchange>>>;
 
 /// What one login (or `lookup-self`, for `method: token`) told us. Not
 /// `Debug`: it holds the token, and a later `{:?}` must not be able to
@@ -64,19 +71,22 @@ impl Session {
         http: &reqwest::Client,
         clock: &dyn Clock,
     ) -> Result<(), SessionError> {
-        let lease = fresh_login(cfg, http, clock)?;
+        let lease = fresh_login(cfg, http, clock, None)?;
         *self.lease.lock().unwrap_or_else(PoisonError::into_inner) = Some(lease);
         Ok(())
     }
 
     /// Before a request: the token to send, renewing or re-logging in first
     /// when under a third of the lease is left. Wired in by the KV preflight
-    /// (`kv::request`); transit (#9) will call it the same way.
+    /// (`kv::request`); transit (#9) will call it the same way. `record`
+    /// (the caller's `Ctx.recorded`, or `None` outside a KV dispatch) gets
+    /// any renewal or login exchange this makes.
     pub fn ensure(
         &self,
         cfg: &VaultConfig,
         http: &reqwest::Client,
         clock: &dyn Clock,
+        record: Record<'_>,
     ) -> Result<String, SessionError> {
         let mut guard = self.lease.lock().unwrap_or_else(PoisonError::into_inner);
         // `None` only ever means "revoked": `init` always fills the lease
@@ -90,7 +100,7 @@ impl Session {
         if !expired(&current, clock) {
             return Ok(current.token);
         }
-        let lease = renew_or_relogin(cfg, http, clock, &current)?;
+        let lease = renew_or_relogin(cfg, http, clock, &current, record)?;
         let token = lease.token.clone();
         *guard = Some(lease);
         Ok(token)
@@ -107,6 +117,7 @@ impl Session {
         cfg: &VaultConfig,
         http: &reqwest::Client,
         clock: &dyn Clock,
+        record: Record<'_>,
     ) -> Result<Option<String>, SessionError> {
         let mut guard = self.lease.lock().unwrap_or_else(PoisonError::into_inner);
         let Some(current) = guard.clone() else {
@@ -138,7 +149,7 @@ impl Session {
                 "the token expired or was revoked; a role-based login method is the way for CI",
             ));
         }
-        let lease = fresh_login(cfg, http, clock)?;
+        let lease = fresh_login(cfg, http, clock, record)?;
         let token = lease.token.clone();
         *guard = Some(lease);
         Ok(Some(token))
@@ -149,7 +160,8 @@ impl Session {
     /// call happens outside the lock: a drop can run concurrently with a
     /// dispatch still using the session (the host's own guarantee), and
     /// holding the lock across it would only block that dispatch for no
-    /// reason, since the handle is going away either way.
+    /// reason, since the handle is going away either way. Not part of any
+    /// dispatch's own `Ctx.recorded`, so `record: None`.
     pub fn revoke(&self, cfg: &VaultConfig, http: &reqwest::Client) -> Result<(), String> {
         let lease = self
             .lease
@@ -170,6 +182,7 @@ fn renew_or_relogin(
     http: &reqwest::Client,
     clock: &dyn Clock,
     current: &Lease,
+    record: Record<'_>,
 ) -> Result<Lease, SessionError> {
     if current.renewable
         && let Ok(renewed) = renew_self(cfg, http, clock, current)
@@ -177,7 +190,7 @@ fn renew_or_relogin(
     {
         return Ok(renewed);
     }
-    fresh_login(cfg, http, clock)
+    fresh_login(cfg, http, clock, record)
 }
 
 /// `v1/<path>` under the instance's address; the KV preflight and the KV
@@ -204,10 +217,6 @@ pub(crate) struct RequestError {
     pub(crate) status: Option<reqwest::StatusCode>,
     pub(crate) transport: bool,
     pub(crate) message: String,
-    /// The response's own raw text, when there was a response to read: a
-    /// diagnostic shows this, never `message` (already prefixed with the
-    /// method, the URL and `vault_errors`' extraction of it).
-    pub(crate) body: Option<String>,
 }
 
 impl From<RequestError> for String {
@@ -222,7 +231,6 @@ impl From<String> for RequestError {
             status: None,
             transport: false,
             message,
-            body: None,
         }
     }
 }
@@ -321,51 +329,111 @@ pub(crate) fn classify_connect_error(
     }
 }
 
+/// Everything one `request_json` call needs, bundled against
+/// `clippy::too_many_arguments` now that a recorded exchange needs even
+/// more of it. `content_type` is a field rather than a literal because the
+/// KV patch step needs `application/merge-patch+json`; every other caller
+/// passes the plain JSON one.
+pub(crate) struct Call<'a> {
+    pub(crate) method: reqwest::Method,
+    pub(crate) url: String,
+    pub(crate) namespace: Option<&'a str>,
+    pub(crate) token: Option<&'a str>,
+    pub(crate) body: Option<Value>,
+    pub(crate) content_type: &'a str,
+    /// What a recorded exchange shows as the request body, when it must
+    /// differ from `body` itself: the login body's field names with every
+    /// value blanked, never the real `role_id`/`secret_id`/`jwt` (the
+    /// issue's own rule). `None` means show `body` itself, which is every
+    /// KV call's own table or JSON — already registered in `scan`, not a
+    /// secret by default.
+    pub(crate) shown_body: Option<Value>,
+}
+
 /// One request, with the namespace header on every call as the config
-/// requires, and the token header when there is one to send. `content_type`
-/// is a parameter rather than a literal because the KV patch step needs
-/// `application/merge-patch+json`; every other caller passes the plain JSON
-/// one. `pub(crate)`: the KV layer (`kv.rs`) and `probe.rs` build on it too.
+/// requires, and the token header when there is one to send. The real
+/// exchange — status and response text included, on every exit path, not
+/// only a failing one — is appended to `record` as it happens, never
+/// reconstructed afterwards: `kv.rs`'s `Failure`/`Ctx.recorded` and the
+/// login/renewal path (`Session::ensure`/`on_forbidden`) share this one
+/// site. `pub(crate)`: the KV layer (`kv.rs`) and `probe.rs` build on it
+/// too (the latter always with `record: None`).
 pub(crate) async fn request_json(
     http: &reqwest::Client,
-    method: reqwest::Method,
-    url: String,
-    namespace: Option<&str>,
-    token: Option<&str>,
-    body: Option<Value>,
-    content_type: &str,
+    call: Call<'_>,
+    record: Record<'_>,
 ) -> Result<Value, RequestError> {
-    let no_status = |message: String, body: Option<String>| RequestError {
+    let Call {
+        method,
+        url,
+        namespace,
+        token,
+        body,
+        content_type,
+        shown_body,
+    } = call;
+    let no_status = |message: String| RequestError {
         status: None,
         transport: false,
         message,
-        body,
     };
-    let mut request = http.request(method.clone(), &url);
+    let mut headers = Vec::new();
     if let Some(namespace) = namespace {
-        request = request.header("X-Vault-Namespace", namespace);
+        headers.push(("X-Vault-Namespace".to_string(), namespace.to_string()));
     }
     if let Some(token) = token {
-        request = request.header("X-Vault-Token", token);
+        headers.push(("X-Vault-Token".to_string(), token.to_string()));
+    }
+    let request_body = shown_body
+        .as_ref()
+        .or(body.as_ref())
+        .map(ToString::to_string);
+    let push = |status: Option<reqwest::StatusCode>, response_body: Option<String>| {
+        let Some(record) = record else {
+            return;
+        };
+        record.borrow_mut().push(Exchange {
+            method: method.to_string(),
+            url: url.clone(),
+            request_headers: headers.clone(),
+            request_body: request_body.clone(),
+            status: status.map(|s| s.as_u16()),
+            response_body,
+        });
+    };
+    let mut request = http.request(method.clone(), &url);
+    for (name, value) in &headers {
+        request = request.header(name, value);
     }
     if let Some(body) = &body {
         request = request
             .header("content-type", content_type)
             .body(serde_json::to_string(body).unwrap_or_default());
     }
-    let response = request.send().await.map_err(|error| RequestError {
-        status: None,
-        transport: true,
-        message: classify_connect_error(&method, &url, &error),
-        body: None,
-    })?;
+    let response = match request.send().await {
+        Ok(response) => response,
+        Err(error) => {
+            push(None, None);
+            return Err(RequestError {
+                status: None,
+                transport: true,
+                message: classify_connect_error(&method, &url, &error),
+            });
+        }
+    };
     let status = response.status();
-    let text = response.text().await.map_err(|error| RequestError {
-        status: Some(status),
-        transport: true,
-        message: format!("{method} {url}: reading the response body failed: {error}"),
-        body: None,
-    })?;
+    let text = match response.text().await {
+        Ok(text) => text,
+        Err(error) => {
+            push(Some(status), None);
+            return Err(RequestError {
+                status: Some(status),
+                transport: true,
+                message: format!("{method} {url}: reading the response body failed: {error}"),
+            });
+        }
+    };
+    push(Some(status), Some(text.clone()));
     if !status.is_success() {
         return Err(RequestError {
             status: Some(status),
@@ -374,19 +442,14 @@ pub(crate) async fn request_json(
             // reads the same status the same way).
             transport: status == reqwest::StatusCode::SERVICE_UNAVAILABLE,
             message: format!("{method} {url}: {}", vault_errors(&text, status)),
-            body: Some(text),
         });
     }
     if text.trim().is_empty() {
         // `revoke-self` (and any other call) answers 204 No Content.
         return Ok(Value::Null);
     }
-    serde_json::from_str(&text).map_err(|error| {
-        no_status(
-            format!("{method} {url}: malformed JSON reply ({error})"),
-            Some(text),
-        )
-    })
+    serde_json::from_str(&text)
+        .map_err(|error| no_status(format!("{method} {url}: malformed JSON reply ({error})")))
 }
 
 /// Vault's error body is `{"errors": ["..."]}`; falls back to the bare
@@ -406,6 +469,12 @@ fn vault_errors(text: &str, status: reqwest::StatusCode) -> String {
         .unwrap_or_else(|| status.to_string())
 }
 
+// Never recorded, even inside a dispatch call that does record: a real
+// Vault's lookup-self body carries the token under `data.id`, a field name
+// the host's own by-name JSON masking does not recognise as sensitive
+// (unlike `auth.client_token`, whose name contains "token"). Showing the
+// KV request itself is what a tester needs; this internal liveness check
+// is not worth the risk.
 fn lookup_self(
     http: &reqwest::Client,
     cfg: &VaultConfig,
@@ -413,15 +482,22 @@ fn lookup_self(
 ) -> Result<Value, RequestError> {
     block_on(request_json(
         http,
-        reqwest::Method::GET,
-        url(cfg, "auth/token/lookup-self"),
-        cfg.namespace.as_deref(),
-        Some(token),
+        Call {
+            method: reqwest::Method::GET,
+            url: url(cfg, "auth/token/lookup-self"),
+            namespace: cfg.namespace.as_deref(),
+            token: Some(token),
+            body: None,
+            content_type: "application/json",
+            shown_body: None,
+        },
         None,
-        "application/json",
     ))
 }
 
+// Not recorded either, for the same reason as `lookup_self`: its own
+// reply has no token-shaped field, but it is one more unreviewed body a
+// future server version could add one to.
 fn renew_self(
     cfg: &VaultConfig,
     http: &reqwest::Client,
@@ -431,12 +507,16 @@ fn renew_self(
     let body = json!({ "increment": current.duration.as_secs() });
     let reply = block_on(request_json(
         http,
-        reqwest::Method::POST,
-        url(cfg, "auth/token/renew-self"),
-        cfg.namespace.as_deref(),
-        Some(&current.token),
-        Some(body),
-        "application/json",
+        Call {
+            method: reqwest::Method::POST,
+            url: url(cfg, "auth/token/renew-self"),
+            namespace: cfg.namespace.as_deref(),
+            token: Some(&current.token),
+            body: Some(body),
+            content_type: "application/json",
+            shown_body: None,
+        },
+        None,
     ))?;
     let Some(lease_duration) = reply["auth"]["lease_duration"].as_u64() else {
         return Err("renew-self reply has no auth.lease_duration".to_string());
@@ -453,12 +533,16 @@ fn renew_self(
 fn revoke_self(http: &reqwest::Client, cfg: &VaultConfig, token: &str) -> Result<(), String> {
     block_on(request_json(
         http,
-        reqwest::Method::POST,
-        url(cfg, "auth/token/revoke-self"),
-        cfg.namespace.as_deref(),
-        Some(token),
+        Call {
+            method: reqwest::Method::POST,
+            url: url(cfg, "auth/token/revoke-self"),
+            namespace: cfg.namespace.as_deref(),
+            token: Some(token),
+            body: None,
+            content_type: "application/json",
+            shown_body: None,
+        },
         None,
-        "application/json",
     ))?;
     Ok(())
 }
@@ -487,16 +571,39 @@ fn jwt_value(cfg: &VaultConfig) -> Result<String, String> {
         .map_err(|error| format!("jwt_file: {error}"))
 }
 
+/// The field names of a login body, every value blanked: the issue's own
+/// rule ("a login request body carries the field names without values"),
+/// so `role_id`/`secret_id`/`jwt` never reach a diagnostic or debug output
+/// even though the real body is still what is actually sent.
+fn shown_login_body(body: &Value) -> Value {
+    match body {
+        Value::Object(fields) => {
+            Value::Object(fields.keys().map(|k| (k.clone(), Value::Null)).collect())
+        }
+        other => other.clone(),
+    }
+}
+
 /// `POST auth/<mount>/login` for every method but `token`.
-fn log_in(cfg: &VaultConfig, http: &reqwest::Client) -> Result<String, SessionError> {
+fn log_in(
+    cfg: &VaultConfig,
+    http: &reqwest::Client,
+    record: Record<'_>,
+) -> Result<String, SessionError> {
+    let body = login_body(cfg)?;
+    let shown_body = shown_login_body(&body);
     let reply = block_on(request_json(
         http,
-        reqwest::Method::POST,
-        url(cfg, &format!("auth/{}/login", cfg.auth_mount)),
-        cfg.namespace.as_deref(),
-        None,
-        Some(login_body(cfg)?),
-        "application/json",
+        Call {
+            method: reqwest::Method::POST,
+            url: url(cfg, &format!("auth/{}/login", cfg.auth_mount)),
+            namespace: cfg.namespace.as_deref(),
+            token: None,
+            body: Some(body),
+            content_type: "application/json",
+            shown_body: Some(shown_body),
+        },
+        record,
     ))?;
     reply["auth"]["client_token"]
         .as_str()
@@ -511,11 +618,12 @@ fn fresh_login(
     cfg: &VaultConfig,
     http: &reqwest::Client,
     clock: &dyn Clock,
+    record: Record<'_>,
 ) -> Result<Lease, SessionError> {
     let (token, from_login) = if cfg.method == Method::Token {
         (cfg.token.clone().unwrap_or_default(), false)
     } else {
-        (log_in(cfg, http)?, true)
+        (log_in(cfg, http, record)?, true)
     };
     let data = lookup_self(http, cfg, &token)?;
     let Some(ttl) = data["data"]["ttl"].as_u64() else {
