@@ -44,7 +44,7 @@ default_vault: main
 | `tls_ca`, `tls_cert`, `tls_key` | TLS material; `tls_cert` and `tls_key` go together |
 | `tls_server_name` | the host name the server's certificate is verified against and sent as SNI, while `address` stays where the connection goes; needs an `https` address and a bare host name |
 | `timeout_secs` | limit on one HTTP request; default 10 |
-| `transit_mount` | where transit is mounted; default `transit` (transit steps are not implemented yet) |
+| `transit_mount` | where transit is mounted; default `transit` |
 
 `tls_server_name` serves a server reachable only by IP, or behind a load balancer whose certificate carries another name: requests are sent to that name (so the `Host` header carries it too) and it is pinned to the addresses `address` resolves to, once, when the instance starts. A proxy in the environment (`HTTPS_PROXY`, `ALL_PROXY`) resolves `tls_server_name` itself, so the pin does not apply, and a `NO_PROXY` entry written for the `address` host no longer matches: list `tls_server_name` there instead.
 
@@ -85,6 +85,18 @@ The two lists share only the word `secret`; otherwise they do not overlap, and n
 | `vault secret "<path>" version <n> should contain:` | KV v2 only, this version's data (loose match); fatal `input` on KV v1 |
 
 Every assertion reads the server again on each attempt, so `I expect the next assertion to pass within 5 seconds` waits for a value someone else writes.
+
+### Transit keys
+
+| Step | Effect |
+|---|---|
+| `I create vault transit key "<key>"` / `… with:` | creates the key; fatal `input` when it already exists. The table's `field`, `value` rows may name `type` (as the server spells it; its default is `aes256-gcm96`), `derived` and `exportable` (`true` or `false`) |
+| `I ensure vault transit key "<key>"` / `… with:` | creates the key when absent; an existing key passes when the table's parameters equal its own (without a table any existing key passes), otherwise fatal `input` naming each differing parameter with both values |
+| `I rotate vault transit key "<key>"` | adds a key version, then sets `vault_transit_key_version` to the key's latest version |
+| `I set vault transit key "<key>" min decryption version to <n>` | ciphertexts of versions below `n` stop decrypting |
+| `I destroy vault transit key "<key>"` | allows deletion, then deletes the key; **everything encrypted under it becomes unreadable for good** |
+
+An unknown field, a repeated field or a value that is not `true` or `false` is fatal `input` before any request. `create` reads the key first and is not race-free across parallel files: two files that create the same key can both see it absent. Rotation and `min decryption version` change the key for every file that uses it, so files of one run that share a key belong in a `@serial` chain; a key per run (`I create vault transit key "orders-<<run_id>>"`) only keeps separate runs that share one Vault apart. `create` and `ensure` need read permission on `transit/keys/<key>`: a forbidden read stops them with class `input` rather than guessing whether the key exists.
 
 ### Logins
 

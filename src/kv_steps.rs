@@ -65,7 +65,7 @@ pub fn specs() -> Value {
 /// table — so a table missing it does not silently drop its first data row
 /// (gherkin guarantees every row is as long as row 0, which is checked
 /// here, so the indexing below cannot panic).
-fn table_to_object(table: Option<&[Vec<String>]>) -> Result<Value, String> {
+pub(crate) fn table_to_object(table: Option<&[Vec<String>]>) -> Result<Value, String> {
     let rows = table.ok_or_else(|| "this step needs a table of field / value rows".to_string())?;
     let header_ok = rows
         .first()

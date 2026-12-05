@@ -13,6 +13,7 @@ use axum::Json;
 use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use base64::Engine;
 use base64::engine::general_purpose::STANDARD;
@@ -25,6 +26,22 @@ pub(crate) struct Key {
     pub(crate) latest: u32,
     pub(crate) min_decryption: u32,
     pub(crate) derived: bool,
+    pub(crate) kind: String,
+    pub(crate) exportable: bool,
+    pub(crate) deletion_allowed: bool,
+}
+
+impl Key {
+    pub(crate) fn new(derived: bool, exportable: bool, key_type: &str) -> Self {
+        Self {
+            latest: 1,
+            min_decryption: 1,
+            derived,
+            kind: key_type.to_string(),
+            exportable,
+            deletion_allowed: false,
+        }
+    }
 }
 
 #[derive(Default)]
@@ -38,6 +55,10 @@ pub(crate) struct TransitState {
     pub(crate) refuse_encrypt: AtomicBool,
     /// The JSON body of the last request that reached `encrypt`, as received.
     pub(crate) last_encrypt_body: Mutex<Option<Value>>,
+    /// Every request that reached a key-management route (create, rotate,
+    /// config, delete), whatever came of it: "without a write" is a count of
+    /// zero, not a comparison of state.
+    pub(crate) key_writes: AtomicU32,
 }
 
 impl TransitState {
@@ -46,14 +67,8 @@ impl TransitState {
     }
 
     pub(crate) fn add_key(&self, name: &str, derived: bool) {
-        self.lock().insert(
-            name.to_string(),
-            Key {
-                latest: 1,
-                min_decryption: 1,
-                derived,
-            },
-        );
+        self.lock()
+            .insert(name.to_string(), Key::new(derived, false, "aes256-gcm96"));
     }
 
     /// What `I rotate vault transit key` will do (#25): a new latest version.
@@ -109,6 +124,10 @@ async fn read_key(Path(name): Path<String>, State(store): State<Arc<Store>>) -> 
                     .map(|v| (v.to_string(), json!(1_700_000_000 + v)))
                     .collect::<serde_json::Map<_, _>>(),
                 "min_decryption_version": key.min_decryption,
+                "type": key.kind,
+                "derived": key.derived,
+                "exportable": key.exportable,
+                "deletion_allowed": key.deletion_allowed,
             }})),
         ),
         None => refuse(StatusCode::NOT_FOUND, "no such key"),
@@ -139,11 +158,9 @@ async fn encrypt(
         return refuse(StatusCode::BAD_REQUEST, "missing plaintext");
     };
     let mut keys = store.transit.lock();
-    let key = keys.entry(name).or_insert(Key {
-        latest: 1,
-        min_decryption: 1,
-        derived: false,
-    });
+    let key = keys
+        .entry(name)
+        .or_insert_with(|| Key::new(false, false, "aes256-gcm96"));
     if key.derived && body["context"].is_null() {
         return refuse(
             StatusCode::BAD_REQUEST,
@@ -224,9 +241,113 @@ async fn rewrap(
     }
 }
 
+/// Counts the request as a key write and refuses it when the token is dead.
+fn start_write(store: &Store) -> Option<Response> {
+    store.transit.key_writes.fetch_add(1, Ordering::SeqCst);
+    (!store.token_alive.load(Ordering::SeqCst))
+        .then(|| refuse(StatusCode::FORBIDDEN, "permission denied").into_response())
+}
+
+/// Vault answers a create of an existing key with success and changes
+/// nothing: the plugin must read first, or it would not notice.
+async fn create_key(
+    Path(name): Path<String>,
+    State(store): State<Arc<Store>>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Some(refused) = start_write(&store) {
+        return refused;
+    }
+    store.transit.lock().entry(name).or_insert_with(|| {
+        Key::new(
+            body["derived"].as_bool().unwrap_or(false),
+            body["exportable"].as_bool().unwrap_or(false),
+            body["type"].as_str().unwrap_or("aes256-gcm96"),
+        )
+    });
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn rotate_key(Path(name): Path<String>, State(store): State<Arc<Store>>) -> Response {
+    if let Some(refused) = start_write(&store) {
+        return refused;
+    }
+    match store.transit.lock().get_mut(&name) {
+        Some(key) => {
+            key.latest += 1;
+            StatusCode::NO_CONTENT.into_response()
+        }
+        None => refuse(
+            StatusCode::BAD_REQUEST,
+            "no existing key named could be found",
+        )
+        .into_response(),
+    }
+}
+
+async fn configure_key(
+    Path(name): Path<String>,
+    State(store): State<Arc<Store>>,
+    Json(body): Json<Value>,
+) -> Response {
+    if let Some(refused) = start_write(&store) {
+        return refused;
+    }
+    let mut keys = store.transit.lock();
+    let Some(key) = keys.get_mut(&name) else {
+        return refuse(
+            StatusCode::BAD_REQUEST,
+            "no existing key named could be found",
+        )
+        .into_response();
+    };
+    if let Some(min) = body["min_decryption_version"].as_u64() {
+        if min > u64::from(key.latest) {
+            return refuse(
+                StatusCode::BAD_REQUEST,
+                "min decryption version cannot be greater than the latest version",
+            )
+            .into_response();
+        }
+        key.min_decryption = u32::try_from(min).unwrap_or(1).max(1);
+    }
+    if let Some(allowed) = body["deletion_allowed"].as_bool() {
+        key.deletion_allowed = allowed;
+    }
+    StatusCode::NO_CONTENT.into_response()
+}
+
+async fn delete_key(Path(name): Path<String>, State(store): State<Arc<Store>>) -> Response {
+    if let Some(refused) = start_write(&store) {
+        return refused;
+    }
+    let mut keys = store.transit.lock();
+    match keys.get(&name) {
+        None => refuse(
+            StatusCode::BAD_REQUEST,
+            "no existing key named could be found",
+        )
+        .into_response(),
+        Some(key) if !key.deletion_allowed => refuse(
+            StatusCode::BAD_REQUEST,
+            "deletion is not allowed for this key",
+        )
+        .into_response(),
+        Some(_) => {
+            keys.remove(&name);
+            StatusCode::NO_CONTENT.into_response()
+        }
+    }
+}
+
 pub(crate) fn routes() -> Router<Arc<Store>> {
     Router::new()
-        .route("/v1/transit/keys/{name}", get(read_key))
+        .route(
+            "/v1/transit/keys/{name}",
+            get(read_key).post(create_key).delete(delete_key),
+        )
+        .route("/v1/transit/keys/{name}/rotate", post(rotate_key))
+        .route("/v1/transit/keys/{name}/config", post(configure_key))
         .route("/v1/transit/encrypt/{name}", post(encrypt))
         .route("/v1/transit/decrypt/{name}", post(decrypt))
         .route("/v1/transit/rewrap/{name}", post(rewrap))
