@@ -10,7 +10,7 @@ use std::sync::{Mutex, PoisonError};
 
 use serde_json::{Value, json};
 
-use crate::call::{CallError, Ctx, request};
+use crate::call::{CallError, Ctx, request, request_query};
 
 const JSON: &str = "application/json";
 const MERGE_PATCH: &str = "application/merge-patch+json";
@@ -196,12 +196,12 @@ pub struct GetResult {
 pub fn get(ctx: &Ctx, located: &Located, at_version: Option<u64>) -> Result<GetResult, CallError> {
     let path = match located.version {
         1 => format!("{}/{}", located.mount, located.rest),
-        _ => match at_version {
-            Some(v) => format!("{}/data/{}?version={v}", located.mount, located.rest),
-            None => format!("{}/data/{}", located.mount, located.rest),
-        },
+        _ => format!("{}/data/{}", located.mount, located.rest),
     };
-    let reply = request(ctx, &reqwest::Method::GET, &path, None, JSON)?;
+    let query = at_version
+        .filter(|_| located.version != 1)
+        .map_or(String::new(), |v| format!("version={v}"));
+    let reply = request_query(ctx, &reqwest::Method::GET, &path, &query, None, JSON)?;
     let (data, version) = match located.version {
         1 => (reply["data"].clone(), None),
         _ => (

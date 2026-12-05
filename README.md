@@ -96,6 +96,8 @@ Every assertion reads the server again on each attempt, so `I expect the next as
 | `I set vault transit key "<key>" min decryption version to <n>` | ciphertexts of versions below `n` stop decrypting |
 | `I destroy vault transit key "<key>"` | allows deletion, then deletes the key; **everything encrypted under it becomes unreadable for good** |
 
+A key or secret path with a `.` or `..` segment (also as `%2e`), a `\`, `?`, `#` or `%`, a control character, or a trailing space is fatal `input` before any request: the URL would reach another key than the one written.
+
 An unknown field, a repeated field or a value that is not `true` or `false` is fatal `input` before any request. `create` reads the key first and is not race-free across parallel files: two files that create the same key can both see it absent. Rotation and `min decryption version` change the key for every file that uses it, so files of one run that share a key belong in a `@serial` chain; a key per run (`I create vault transit key "orders-<<run_id>>"`) only keeps separate runs that share one Vault apart. `create` and `ensure` need read permission on `transit/keys/<key>`: a forbidden read stops them with class `input` rather than guessing whether the key exists.
 
 ### Logins

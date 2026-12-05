@@ -102,6 +102,31 @@ pub struct Ctx<'a> {
     pub recorded: RefCell<Vec<Exchange>>,
 }
 
+/// The URL parser resolves `.` and `..` segments (also as `%2e`), reads `\\`
+/// as `/`, cuts the path at `?` or `#`, drops tabs and line breaks, trims
+/// trailing spaces, and Vault decodes `%`: such a name reaches another key than
+/// the one written. Refused, not encoded: encoding does not protect `..`.
+fn check_path(path: &str) -> Result<(), CallError> {
+    let bad = if let Some(segment) = path.split('/').find(|s| matches!(*s, "." | "..")) {
+        Some(format!("the segment `{segment}`"))
+    } else if let Some(c) = path
+        .chars()
+        .find(|c| matches!(c, '\\' | '?' | '#' | '%') || c.is_control())
+    {
+        Some(format!("the character {c:?}"))
+    } else if path.ends_with(' ') {
+        Some("a trailing space".to_string())
+    } else {
+        None
+    };
+    match bad {
+        Some(what) => Err(CallError::Input(format!(
+            "{path:?} has {what}, which would change the request path"
+        ))),
+        None => Ok(()),
+    }
+}
+
 /// One request under this instance's token, with exactly one retry: a 403
 /// checks whether the token used is still alive (`Session::on_forbidden`)
 /// and, if not, logs in again once and retries with the fresh token. A live
@@ -118,11 +143,28 @@ pub fn request(
     body: Option<Value>,
     content_type: &str,
 ) -> Result<Value, CallError> {
+    request_query(ctx, method, path, "", body, content_type)
+}
+
+/// `request` with a query string the caller built from typed values only; the
+/// guard checks the path alone, so a step's text can never reach the query.
+pub fn request_query(
+    ctx: &Ctx,
+    method: &reqwest::Method,
+    path: &str,
+    query: &str,
+    body: Option<Value>,
+    content_type: &str,
+) -> Result<Value, CallError> {
+    check_path(path)?;
     let token = ctx
         .session
         .ensure(ctx.cfg, ctx.http, ctx.clock, Some(&ctx.recorded))
         .map_err(CallError::from)?;
-    let url = login::url(ctx.cfg, path);
+    let mut url = login::url(ctx.cfg, path);
+    if !query.is_empty() {
+        url = format!("{url}?{query}");
+    }
     let error = match block_on(login::request_json(
         ctx.http,
         login::Call {
