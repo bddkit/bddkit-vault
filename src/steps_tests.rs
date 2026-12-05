@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 
 use serde_json::{Value, json};
 
+use crate::call::Ctx;
 use crate::reply;
 use crate::steps::{self, Request};
 use crate::test_stub::{Harness, spawn_stub};
@@ -599,96 +600,83 @@ fn step_count_matches_the_spec_array() {
     assert_eq!(array.len(), 14, "steps::STEP_COUNT must track this");
 }
 
-/// The table the issue asks for: every `(status or transport, step kind)`
-/// pair this plugin can see, mapped to the `(status, class)` it must
-/// produce. `classify` is the one function every call site builds its
-/// reply on, so this pins the mapping once rather than once per call site.
+/// The 0.1.0 step table: adapters' `unsupported_steps` and
+/// `bddkit_validate_step` rely on these indices, so a later family may only
+/// append (epic invariant 1).
 #[test]
-fn status_and_step_kind_classify_as_the_epic_names_them() {
-    let ctx = reply::Ctx {
-        artifacts_dir: String::new(),
-        workspace_dir: String::new(),
-        debug: false,
-    };
-    let cases: &[(crate::kv::KvError, bool, &str, Option<&str>)] = &[
-        // Server refusals the epic names `input`, on an action.
-        (
-            crate::kv::KvError::Status(400, "bad".into()),
-            false,
-            "fatal",
-            Some("input"),
-        ),
-        (
-            crate::kv::KvError::Status(403, "denied".into()),
-            false,
-            "fatal",
-            Some("input"),
-        ),
-        (
-            crate::kv::KvError::Status(404, "missing".into()),
-            false,
-            "fatal",
-            Some("input"),
-        ),
-        (
-            crate::kv::KvError::Status(405, "method".into()),
-            false,
-            "fatal",
-            Some("input"),
-        ),
-        // The same refusals on an assertion: still terminal, never polled.
-        (
-            crate::kv::KvError::Status(403, "denied".into()),
-            true,
-            "fatal",
-            Some("input"),
-        ),
-        // No connection, a TLS error, a timeout or a 503: `transport`,
-        // `not_yet` on an assertion, `fatal` on an action.
-        (
-            crate::kv::KvError::Transport("no connection".into()),
-            false,
-            "fatal",
-            Some("transport"),
-        ),
-        (
-            crate::kv::KvError::Transport("the server is sealed".into()),
-            true,
-            "not_yet",
-            Some("transport"),
-        ),
-        // This module's own finding (a path under no mount) is `input`
-        // regardless of step kind.
-        (
-            crate::kv::KvError::Input("not under any mount".into()),
-            true,
-            "fatal",
-            Some("input"),
-        ),
-        // Anything else (a malformed reply) stays the plugin default.
-        (
-            crate::kv::KvError::Other("malformed JSON reply".into()),
-            false,
-            "fatal",
-            None,
-        ),
-        (
-            crate::kv::KvError::Other("malformed JSON reply".into()),
-            true,
-            "fatal",
-            None,
-        ),
+fn the_first_fourteen_steps_are_the_0_1_0_table_byte_for_byte() {
+    let specs = steps::spec_json();
+    let kv = Value::Array(specs.as_array().expect("array")[..14].to_vec());
+    assert_eq!(
+        kv.to_string(),
+        include_str!("../tests/fixtures/kv-steps-0.1.0.json")
+    );
+}
+
+/// A reply the probe family returns names the family-local index it got.
+fn probe_route(_: &Ctx, local: usize, _: &Request) -> Result<String, String> {
+    Err(format!("probe step {local}"))
+}
+
+fn probe_specs() -> Value {
+    json!([{ "expression": "probe", "group": "vault", "kind": "action", "sets_vars": [] }])
+}
+
+#[test]
+fn a_later_family_gets_its_local_index_and_no_kv_preflight() {
+    let (address, store) = spawn_stub();
+    let harness = Harness::new(&address);
+    let ctx = harness.ctx();
+    let families = [
+        steps::KV,
+        steps::Family {
+            specs: probe_specs,
+            route: probe_route,
+        },
     ];
-    for (error, is_assertion, want_status, want_class) in cases {
-        let raw = steps::classify(error, *is_assertion)("boom", None, &json!([]), &ctx);
-        let reply = status(&raw);
-        assert_eq!(
-            reply["status"], *want_status,
-            "{error:?} is_assertion={is_assertion}: {reply}"
-        );
-        match want_class {
-            Some(class) => assert_eq!(reply["class"], *class, "{error:?}: {reply}"),
-            None => assert!(reply.get("class").is_none(), "{error:?}: {reply}"),
-        }
-    }
+    let probe = steps::step_count_of(&families) - 1;
+    assert_eq!(probe, 14, "the probe family follows the 14 KV steps");
+    // Its first argument is no KV path: a KV preflight would fail on it.
+    let reply = status(&steps::route_in(
+        &families,
+        &ctx,
+        probe,
+        &request(&["key-name-not-a-path"], None, None),
+    ));
+    assert_eq!(reply["status"], "fatal", "{reply}");
+    assert_eq!(reply["class"], "input", "{reply}");
+    assert!(
+        reply["error"].as_str().unwrap().contains("probe step 0"),
+        "{reply}"
+    );
+    assert_eq!(store.mount_lookups.load(Ordering::SeqCst), 0);
+    assert!(ctx.recorded.borrow().is_empty());
+    // And the last KV step still reaches KV, with its own index.
+    let kv = status(&steps::route_in(
+        &families,
+        &ctx,
+        13,
+        &request(
+            &["secret/app/x", "1"],
+            Some(&[&["field", "value"], &["a", "1"]]),
+            None,
+        ),
+    ));
+    assert_eq!(store.mount_lookups.load(Ordering::SeqCst), 1, "{kv}");
+}
+
+#[test]
+fn an_index_past_the_table_is_a_plain_fatal_with_no_call() {
+    let (address, store) = spawn_stub();
+    let harness = Harness::new(&address);
+    let ctx = harness.ctx();
+    let reply = status(&steps::route(
+        &ctx,
+        steps::step_count(),
+        &request(&["secret/app/x"], None, None),
+    ));
+    assert_eq!(reply["status"], "fatal", "{reply}");
+    assert!(reply.get("class").is_none(), "{reply}");
+    assert_eq!(store.mount_lookups.load(Ordering::SeqCst), 0);
+    assert!(ctx.recorded.borrow().is_empty());
 }
