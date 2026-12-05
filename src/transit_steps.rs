@@ -45,13 +45,13 @@ pub fn specs() -> Value {
           "description": "rewraps with a derived transit key under this context",
           "sets_vars": ["{name}"] },
         { "expression": r#"vault transit key "{key}" should decrypt "{ciphertext}" to "{text}""#, "group": "vault", "kind": "assertion",
-          "description": "the transit key decrypts the ciphertext to this text; asks the server again on every attempt",
+          "description": "the transit key decrypts the ciphertext to this text; asks the server again on every attempt; a derived key needs the `with context` form, or the step fails input",
           "sets_vars": [] },
         { "expression": r#"vault transit key "{key}" should decrypt "{ciphertext}" to "{text}" with context "{context}""#, "group": "vault", "kind": "assertion",
           "description": "the derived transit key decrypts the ciphertext to this text under this context",
           "sets_vars": [] },
         { "expression": r#"vault transit key "{key}" should not decrypt "{ciphertext}""#, "group": "vault", "kind": "assertion", "negative": true,
-          "description": "the transit key refuses the ciphertext (for instance, its version is below min_decryption_version); a missing key or a key this token may not read fails input instead",
+          "description": "the transit key refuses the ciphertext (for instance, its version is below min_decryption_version); a missing key, a key this token may not read, or a derived key with no context fails input instead",
           "sets_vars": [] },
         { "expression": r#"vault transit key "{key}" should not decrypt "{ciphertext}" with context "{context}""#, "group": "vault", "kind": "assertion", "negative": true,
           "description": "the derived transit key refuses the ciphertext under this context",
@@ -145,6 +145,10 @@ enum Refusal {
     /// The key read was forbidden: this token cannot tell a refused
     /// ciphertext from a mistyped key name. Same payload as `Refused`.
     Unreadable(String),
+    /// The key is derived and the step carries no context: the server's 400
+    /// says nothing about the ciphertext, so it is neither a refusal nor a
+    /// mismatch. Told by the key read, never by the 400's text.
+    NeedsContext,
     Missing,
     Failed(CallError),
 }
@@ -158,6 +162,9 @@ fn decrypt_or_refusal(
     match transit::decrypt_outcome(ctx, key, ciphertext, context) {
         Ok(decrypted) => Ok(decrypted),
         Err(CallError::Status(400, refused)) => match transit::read_key(ctx, key) {
+            Ok(reply) if context.is_none() && reply["data"]["derived"] == true => {
+                Err(Refusal::NeedsContext)
+            }
             Ok(_) => Err(Refusal::Refused(refused)),
             Err(error) if error.is_not_found() => Err(Refusal::Missing),
             Err(CallError::Status(403, _)) => Err(Refusal::Unreadable(refused)),
@@ -172,6 +179,18 @@ pub(crate) fn missing_key(ctx: &Ctx, key: &str, request: &Request) -> String {
         &format!(
             "transit key {key:?} does not exist at mount {:?}",
             ctx.cfg.transit_mount
+        ),
+        last_exchange(ctx).as_ref(),
+        &json!([]),
+        &request.ctx,
+    )
+}
+
+fn needs_context(ctx: &Ctx, key: &str, request: &Request) -> String {
+    reply::fatal_input(
+        &format!(
+            "transit key {key:?} is derived, so decrypting needs a context: use the \
+             `with context` form of the step"
         ),
         last_exchange(ctx).as_ref(),
         &json!([]),
@@ -219,6 +238,7 @@ fn should_decrypt(ctx: &Ctx, request: &Request, with_context: bool) -> Result<St
             &json!([]),
             &request.ctx,
         ),
+        Err(Refusal::NeedsContext) => needs_context(ctx, key, request),
         Err(Refusal::Missing) => missing_key(ctx, key, request),
         Err(Refusal::Failed(error)) => failed(ctx, "decrypt", key, &error, true, &request.ctx),
     })
@@ -248,6 +268,7 @@ fn should_not_decrypt(ctx: &Ctx, request: &Request, with_context: bool) -> Resul
             &json!([]),
             &request.ctx,
         ),
+        Err(Refusal::NeedsContext) => needs_context(ctx, key, request),
         Err(Refusal::Missing) => missing_key(ctx, key, request),
         Err(Refusal::Failed(error)) => failed(ctx, "decrypt", key, &error, true, &request.ctx),
     })

@@ -422,6 +422,59 @@ fn should_decrypt_and_should_not_decrypt_read_their_own_context_argument() {
 }
 
 #[test]
+fn a_derived_key_without_a_context_fails_input_in_both_decrypt_assertions() {
+    let (address, store) = spawn_stub();
+    store.transit.add_key("tenant", true);
+    let harness = Harness::new(&address);
+    let (_, encrypted) = run(
+        &harness,
+        ENCRYPT_CONTEXT,
+        &["hello", "tenant", "ct", "acme"],
+        false,
+    );
+    let ciphertext = ciphertext_of(&encrypted, "ct");
+
+    for (index, args) in [
+        (SHOULD_DECRYPT, vec!["tenant", &ciphertext, "hello"]),
+        (SHOULD_NOT_DECRYPT, vec!["tenant", &ciphertext]),
+    ] {
+        let (_, reply) = run(&harness, index, &args, false);
+        assert_eq!(reply["status"], "fatal", "{reply}");
+        assert_eq!(reply["class"], "input", "{reply}");
+        let error = reply["error"].as_str().expect("error");
+        assert!(error.contains("with context"), "points at the fix: {error}");
+    }
+
+    // The same refusal on a wrong context is still a refusal.
+    let (_, wrong) = run(
+        &harness,
+        SHOULD_NOT_DECRYPT_CONTEXT,
+        &["tenant", &ciphertext, "other"],
+        false,
+    );
+    assert_eq!(wrong["status"], "passed", "{wrong}");
+}
+
+#[test]
+fn a_context_on_a_plain_key_is_not_a_refusal() {
+    // The servers ignore a context on a key that is not derived (checked on
+    // Vault 2.1/2.2 and OpenBao 2.6/2.7, bddkit-vault#31), so the step is an
+    // ordinary assertion, not a vacuous pass.
+    let (address, store) = spawn_stub();
+    store.transit.add_key("plain", false);
+    let harness = Harness::new(&address);
+    let (_, encrypted) = run(&harness, ENCRYPT, &["hello", "plain", "ct"], false);
+    let ciphertext = ciphertext_of(&encrypted, "ct");
+    let (_, reply) = run(
+        &harness,
+        SHOULD_NOT_DECRYPT_CONTEXT,
+        &["plain", &ciphertext, "acme"],
+        false,
+    );
+    assert_eq!(reply["status"], "not_yet", "{reply}");
+}
+
+#[test]
 fn a_ciphertext_older_than_the_minimum_is_a_mismatch_and_passes_should_not_decrypt() {
     let (address, store) = spawn_stub();
     store.transit.add_key("pii", false);
