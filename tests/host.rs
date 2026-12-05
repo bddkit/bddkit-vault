@@ -260,6 +260,22 @@ fn a_kv_action_refusal_through_the_real_host_is_class_input_and_the_token_stays_
     );
 }
 
+/// Both forms of a transit step (`… into "<name>"` and the same with
+/// `with context`) must be told apart by the real host: a step the host
+/// cannot match is exit 2 before any request, while these reach the plugin
+/// and fail there (the stub has no transit key), exit 1 with class `input`.
+#[test]
+fn a_transit_step_with_and_without_context_matches_through_the_real_host() {
+    let bin = require_bddkit!();
+    let (address, _revokes) = common::spawn_vault_stub();
+    let feature = "Feature: transit\n  Scenario: plain\n    Given I encrypt \"hello\" with vault transit key \"pii\" into \"ct\"\n  Scenario: derived\n    Given I encrypt \"hello\" with vault transit key \"pii\" into \"ct\" with context \"acme\"\n";
+    let cfg = vault_project("transit-match", &main_run(&address), feature);
+    let (code, stdout, junit) = run_with_junit(&bin, &cfg);
+    assert_eq!(code, 1, "{stdout}");
+    assert_eq!(junit.matches("type=\"input\"").count(), 2, "{junit}");
+    assert!(junit.contains("I create"), "{junit}");
+}
+
 /// A `shared` instance (`eager_init`) logged in, interrupted mid-scenario:
 /// `bddkit_drop_instance` runs from the host's interrupt sweep rather than
 /// from the normal end-of-run drain, and the issue names this path

@@ -1,7 +1,7 @@
 //! What every family of steps shares: the per-dispatch context, the one
 //! request path (a single retry on a dead token), the error that path
 //! returns, the choice of reply class for it and the evidence every reply
-//! carries. A family (`kv_steps.rs`, later transit) adds no copy of any of
+//! carries. A family (`kv_steps.rs`, `transit_steps.rs`) adds no copy of any of
 //! these, so `input` / `transport` / `assertion` cannot drift between them.
 
 use std::cell::RefCell;
@@ -15,7 +15,7 @@ use crate::login::{self, RequestError, Session, SessionError};
 use crate::reply::{self, Exchange};
 use crate::runtime::block_on;
 
-/// A failed KV request, classified enough for a step to decide `fatal` vs
+/// A failed request, classified enough for a step to decide `fatal` vs
 /// `not_yet` and to set `class: input` or `class: transport` where the epic
 /// asks for it. `Input` is for an error this module itself finds, with
 /// nothing to do with the server: a path that resolves under no mount.
@@ -109,7 +109,7 @@ pub struct Ctx<'a> {
 /// request_json` appends the real exchange of every attempt — success or
 /// failure, first try or retry — to `ctx.recorded` as it happens; the one
 /// this call ultimately fails or succeeds with is always `recorded`'s last
-/// entry when this returns, which is what `kv_steps.rs` reads for a failure's
+/// entry when this returns, which is what a family reads for a failure's
 /// own diagnostic.
 pub fn request(
     ctx: &Ctx,
@@ -172,8 +172,8 @@ pub fn request(
 /// a TLS error, a timeout or a 503 (sealed, standby) — `not_yet` on an
 /// assertion, which may still see the server recover by the next poll,
 /// `fatal` on an action, which has nothing to poll — and plain `fatal` for
-/// anything else (a malformed reply). The three call sites that turn a
-/// `CallError` into a reply (`kv_steps::kv_failed`, `error_reply`, for the KV preflight's own errors) all build on
+/// anything else (a malformed reply). The call sites that turn a
+/// `CallError` into a reply (`kv_steps::kv_failed`, `transit_steps::failed`, `error_reply`) all build on
 /// this, so a status's class cannot drift between them. A table test pins
 /// every `(status or transport, step kind) -> (status, class)` pair.
 pub fn classify(error: &CallError, is_assertion: bool) -> ReplyFn {
