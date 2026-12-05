@@ -304,6 +304,40 @@ fn the_transit_assertions_match_through_the_real_host() {
     assert_eq!(junit.matches("type=\"input\"").count(), 6, "{junit}");
 }
 
+/// The seven key-management steps are matched by the real host, the plain
+/// and the `with:` forms apart: none needs a key to exist except rotate,
+/// set and destroy, which fail `input` on the stub's missing key, while the
+/// four create and ensure forms reach the plugin, which fails there (the
+/// stub has no transit routes), class `input` for all seven.
+#[test]
+fn the_transit_key_steps_match_through_the_real_host() {
+    let bin = require_bddkit!();
+    let (address, _revokes) = common::spawn_vault_stub();
+    let table = "      | field | value |\n      | type  | aes256-gcm96 |\n";
+    let steps = [
+        "I create vault transit key \"pii\"".to_string(),
+        format!("I create vault transit key \"pii\" with:\n{table}"),
+        "I ensure vault transit key \"pii\"".to_string(),
+        format!("I ensure vault transit key \"pii\" with:\n{table}"),
+        "I rotate vault transit key \"pii\"".to_string(),
+        "I set vault transit key \"pii\" min decryption version to 2".to_string(),
+        "I destroy vault transit key \"pii\"".to_string(),
+    ];
+    let mut feature = "Feature: transit keys\n".to_string();
+    for (i, step) in steps.iter().enumerate() {
+        feature.push_str(&format!("  Scenario: s{i}\n    Given {step}\n"));
+    }
+    let cfg = vault_project("transit-keys", &main_run(&address), &feature);
+    let (code, stdout, junit) = run_with_junit(&bin, &cfg);
+    assert_eq!(code, 1, "{stdout}");
+    assert!(
+        !stdout.contains("undefined") && !stdout.contains("no step matches"),
+        "{stdout}"
+    );
+    assert_eq!(junit.matches("<testcase").count(), 7, "{junit}");
+    assert_eq!(junit.matches("type=\"input\"").count(), 7, "{junit}");
+}
+
 /// A `shared` instance (`eager_init`) logged in, interrupted mid-scenario:
 /// `bddkit_drop_instance` runs from the host's interrupt sweep rather than
 /// from the normal end-of-run drain, and the issue names this path

@@ -65,6 +65,117 @@ pub fn read_key_info(ctx: &Ctx, key: &str) -> Result<KeyInfo, CallError> {
     })
 }
 
+/// `POST transit/keys/<key>`: creates the key, or does nothing to an
+/// existing one (Vault answers success either way), so a step reads first.
+pub fn create_key(ctx: &Ctx, key: &str, params: Value) -> Result<(), CallError> {
+    request(
+        ctx,
+        &reqwest::Method::POST,
+        &path(ctx, "keys", key),
+        Some(params),
+        JSON,
+    )
+    .map(drop)
+}
+
+/// A key-management POST under `transit/keys/<key>/<action>`; the reply is
+/// empty (204), so nothing is read from it.
+fn key_action(ctx: &Ctx, key: &str, action: &str, body: Option<Value>) -> Result<(), CallError> {
+    request(
+        ctx,
+        &reqwest::Method::POST,
+        &format!("{}/{action}", path(ctx, "keys", key)),
+        body,
+        JSON,
+    )
+    .map(drop)
+}
+
+pub fn rotate_key(ctx: &Ctx, key: &str) -> Result<(), CallError> {
+    key_action(ctx, key, "rotate", None)
+}
+
+pub fn set_min_decryption_version(ctx: &Ctx, key: &str, version: u64) -> Result<(), CallError> {
+    key_action(
+        ctx,
+        key,
+        "config",
+        Some(json!({ "min_decryption_version": version })),
+    )
+}
+
+/// `deletion_allowed` first, then the `DELETE` itself: Vault refuses to
+/// delete a key until the flag is set.
+pub fn delete_key(ctx: &Ctx, key: &str) -> Result<(), CallError> {
+    key_action(
+        ctx,
+        key,
+        "config",
+        Some(json!({ "deletion_allowed": true })),
+    )?;
+    request(
+        ctx,
+        &reqwest::Method::DELETE,
+        &path(ctx, "keys", key),
+        None,
+        JSON,
+    )
+    .map(drop)
+}
+
+/// A parameter's value as a difference shows it.
+fn shown(value: &Value) -> String {
+    if value.is_null() {
+        "not reported".to_string()
+    } else {
+        value.to_string()
+    }
+}
+
+/// The parameters a transit key is created with, and the ones `ensure`
+/// compares: only what the step names, anything else is the server's.
+#[derive(Default)]
+pub struct KeyParams {
+    pub key_type: Option<String>,
+    pub derived: Option<bool>,
+    pub exportable: Option<bool>,
+}
+
+impl KeyParams {
+    /// The create request's body: `derived` and `exportable` as JSON booleans.
+    pub fn body(&self) -> Value {
+        let mut body = json!({});
+        if let Some(key_type) = &self.key_type {
+            body["type"] = json!(key_type);
+        }
+        if let Some(derived) = self.derived {
+            body["derived"] = json!(derived);
+        }
+        if let Some(exportable) = self.exportable {
+            body["exportable"] = json!(exportable);
+        }
+        body
+    }
+
+    /// One line per named parameter the existing key (`data` of the key
+    /// read) does not have, with both values. Empty means equal.
+    pub fn differences(&self, data: &Value) -> Vec<String> {
+        let wanted = self.body();
+        wanted
+            .as_object()
+            .into_iter()
+            .flatten()
+            .filter(|(name, value)| data[name.as_str()] != **value)
+            .map(|(name, value)| {
+                format!(
+                    "{name} is {} on the key, {value} in the step",
+                    shown(&data[name.as_str()])
+                )
+            })
+            .collect()
+    }
+}
+
 fn body(field: &str, value: &str, context: Option<&str>) -> Value {
     let mut body = json!({ field: value });
     if let Some(context) = context {

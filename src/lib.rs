@@ -28,6 +28,7 @@ mod test_stub;
 #[cfg(test)]
 mod test_stub_transit;
 mod transit;
+mod transit_key_steps;
 mod transit_steps;
 
 use std::collections::{BTreeSet, HashMap};

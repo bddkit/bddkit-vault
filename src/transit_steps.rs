@@ -68,14 +68,14 @@ pub fn specs() -> Value {
     ])
 }
 
-fn last_exchange(ctx: &Ctx) -> Option<Exchange> {
+pub(crate) fn last_exchange(ctx: &Ctx) -> Option<Exchange> {
     ctx.recorded.borrow().last().cloned()
 }
 
 /// A failed call's reply. On an action a transport failure is `fatal`, on an
 /// assertion `not_yet`; the message names the step and the key, never the
 /// input.
-fn failed(
+pub(crate) fn failed(
     ctx: &Ctx,
     what: &str,
     key: &str,
@@ -167,7 +167,7 @@ fn decrypt_or_refusal(
     }
 }
 
-fn missing_key(ctx: &Ctx, key: &str, request: &Request) -> String {
+pub(crate) fn missing_key(ctx: &Ctx, key: &str, request: &Request) -> String {
     reply::fatal_input(
         &format!(
             "transit key {key:?} does not exist at mount {:?}",
@@ -254,7 +254,7 @@ fn should_not_decrypt(ctx: &Ctx, request: &Request, with_context: bool) -> Resul
 }
 
 /// A version number a step carries.
-fn version_arg(request: &Request, index: usize) -> Result<u64, String> {
+pub(crate) fn version_arg(request: &Request, index: usize) -> Result<u64, String> {
     let raw = request.arg(index)?;
     raw.parse()
         .map_err(|_| format!("{raw:?} is not a version number"))

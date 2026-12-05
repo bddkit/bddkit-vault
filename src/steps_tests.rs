@@ -599,8 +599,8 @@ fn step_count_matches_the_spec_array() {
     let array = specs.as_array().expect("array");
     assert_eq!(
         array.len(),
-        27,
-        "14 KV steps, 6 transit actions, 7 transit assertions"
+        34,
+        "14 KV steps, 6 transit actions, 7 transit assertions, 7 transit key steps"
     );
 }
 

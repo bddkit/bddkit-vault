@@ -10,6 +10,7 @@ use serde_json::{Value, json};
 use crate::call::{Ctx, with_recorded_evidence};
 use crate::kv_steps;
 use crate::reply;
+use crate::transit_key_steps;
 use crate::transit_steps;
 
 /// One family's slice of the step table: its entries and its router.
@@ -31,9 +32,14 @@ pub const TRANSIT: Family = Family {
     route: transit_steps::route,
 };
 
+pub const TRANSIT_KEYS: Family = Family {
+    specs: transit_key_steps::specs,
+    route: transit_key_steps::route,
+};
+
 /// The families in index order. Append only: the adapters' `unsupported_steps`
 /// and `bddkit_validate_step` rely on the indices.
-const FAMILIES: &[Family] = &[KV, TRANSIT];
+const FAMILIES: &[Family] = &[KV, TRANSIT, TRANSIT_KEYS];
 
 fn specs_of(families: &[Family]) -> Value {
     Value::Array(
