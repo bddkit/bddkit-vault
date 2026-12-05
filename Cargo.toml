@@ -4,7 +4,7 @@
 
 [package]
 name = "bddkit-vault"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2024"
 rust-version = "1.97"
 description = "HashiCorp Vault and OpenBao steps for the bddkit acceptance-testing tool"
