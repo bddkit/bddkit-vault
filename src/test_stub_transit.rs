@@ -104,7 +104,10 @@ async fn read_key(Path(name): Path<String>, State(store): State<Arc<Store>>) -> 
             StatusCode::OK,
             Json(json!({"data": {
                 "name": name,
-                "latest_version": key.latest,
+                // No `latest_version`: the plugin must read the `keys` map.
+                "keys": (1..=key.latest)
+                    .map(|v| (v.to_string(), json!(1_700_000_000 + v)))
+                    .collect::<serde_json::Map<_, _>>(),
                 "min_decryption_version": key.min_decryption,
             }})),
         ),

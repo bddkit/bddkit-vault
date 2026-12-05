@@ -176,6 +176,18 @@ pub fn fatal_input(error: &str, exchange: Option<&Exchange>, scan: &Value, ctx: 
     reply("fatal", Some("input"), error, exchange, scan, ctx)
 }
 
+/// A `fatal` the host reports as an assertion failure: an assertion about a
+/// value no later attempt can change (the version a literal ciphertext
+/// names), so polling it would only wait out the deadline.
+pub fn fatal_assertion(
+    error: &str,
+    exchange: Option<&Exchange>,
+    scan: &Value,
+    ctx: &Ctx,
+) -> String {
+    reply("fatal", Some("assertion"), error, exchange, scan, ctx)
+}
+
 /// A `fatal` the epic names `transport`: the same no-connection/TLS/timeout/
 /// 503 failures as `not_yet_transport`, but on an action — there is nothing
 /// to poll, so this is terminal the moment it happens.
