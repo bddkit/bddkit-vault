@@ -194,7 +194,9 @@ fn read(key: Option<&Key>, body: &Value) -> Result<(String, String), Reply> {
             "missing 'context' for key derivation",
         ));
     }
-    if context != context_of(body) {
+    // A key that is not derived ignores the context, as Vault and OpenBao
+    // do (bddkit-vault#31).
+    if key.derived && context != context_of(body) {
         return Err(refuse(
             StatusCode::BAD_REQUEST,
             "cipher: message authentication failed",
