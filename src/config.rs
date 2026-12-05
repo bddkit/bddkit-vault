@@ -229,13 +229,6 @@ pub struct VaultConfig {
     pub tls_key: Option<String>,
     pub tls_server_name: Option<String>,
     pub timeout_secs: f64,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "read by the transit steps, phase 2, not by this issue"
-        )
-    )]
     pub transit_mount: String,
 }
 

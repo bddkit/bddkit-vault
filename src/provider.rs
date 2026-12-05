@@ -6,6 +6,9 @@
 //! `detail`, and the two-layer "a step no provider supports" check that
 //! later steps plug into without any change here.
 
+use base64::Engine;
+use base64::engine::general_purpose::STANDARD;
+
 use crate::config::VaultConfig;
 
 /// Selected by the `provider` config key, `vault` the default. `Ord` gives a
@@ -63,10 +66,38 @@ pub trait Adapter: Send + Sync {
     fn unsupported_steps(&self) -> &'static [u32] {
         &[]
     }
+
+    /// The key version a transit ciphertext names, read before any request:
+    /// the one place that knows the ciphertext format. `Err` is the
+    /// tester's own input (`fatal` `input`) and never quotes the text.
+    fn ciphertext_version(&self, ciphertext: &str) -> Result<u32, String>;
 }
 
 pub struct VaultAdapter;
 pub struct OpenBaoAdapter;
+
+/// `vault:v<N>:<base64>`, the one format both servers use today. Each
+/// adapter delegates here, so a server that diverges overrides its own
+/// method and nothing else. `N` is a positive number (key versions start at
+/// 1) and the payload is non-empty standard base64.
+fn vault_ciphertext_version(ciphertext: &str) -> Result<u32, String> {
+    let not_ciphertext = || "the ciphertext is not of the form vault:v<N>:<base64>".to_string();
+    let mut parts = ciphertext.splitn(3, ':');
+    let (Some("vault"), Some(version), Some(payload)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return Err(not_ciphertext());
+    };
+    let version = version
+        .strip_prefix('v')
+        .filter(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+        .and_then(|n| n.parse::<u32>().ok())
+        .filter(|n| *n >= 1)
+        .ok_or_else(not_ciphertext)?;
+    if payload.is_empty() || STANDARD.decode(payload).is_err() {
+        return Err(not_ciphertext());
+    }
+    Ok(version)
+}
 
 impl Adapter for VaultAdapter {
     fn provider(&self) -> Provider {
@@ -75,6 +106,10 @@ impl Adapter for VaultAdapter {
 
     fn server_name(&self) -> &'static str {
         "Vault"
+    }
+
+    fn ciphertext_version(&self, ciphertext: &str) -> Result<u32, String> {
+        vault_ciphertext_version(ciphertext)
     }
 }
 
@@ -85,6 +120,10 @@ impl Adapter for OpenBaoAdapter {
 
     fn server_name(&self) -> &'static str {
         "OpenBao"
+    }
+
+    fn ciphertext_version(&self, ciphertext: &str) -> Result<u32, String> {
+        vault_ciphertext_version(ciphertext)
     }
 }
 
@@ -151,6 +190,40 @@ mod tests {
         }
         fn unsupported_steps(&self) -> &'static [u32] {
             self.1
+        }
+        fn ciphertext_version(&self, _: &str) -> Result<u32, String> {
+            Err("fake".to_string())
+        }
+    }
+
+    #[test]
+    fn both_adapters_read_the_version_of_a_vault_ciphertext() {
+        for provider in [Provider::Vault, Provider::OpenBao] {
+            let adapter = adapter(provider);
+            assert_eq!(adapter.ciphertext_version("vault:v1:AAEC"), Ok(1));
+            assert_eq!(adapter.ciphertext_version("vault:v12:AAEC"), Ok(12));
+        }
+    }
+
+    #[test]
+    fn a_string_that_is_not_a_ciphertext_is_refused_without_quoting_it() {
+        for bad in [
+            "",
+            "plain",
+            "vault:v1:",
+            "vault:v0:AAEC",
+            "vault:vx:AAEC",
+            "vault:v:AAEC",
+            "vault:v+1:AAEC",
+            "vault:1:AAEC",
+            "vault:v1:not base64!",
+            "vault:v99999999999:AAEC",
+            "other:v1:AAEC",
+        ] {
+            let error = adapter(Provider::Vault)
+                .ciphertext_version(bad)
+                .expect_err(bad);
+            assert!(bad.is_empty() || !error.contains(bad), "{error}");
         }
     }
 

@@ -597,7 +597,7 @@ fn a_table_missing_its_header_refuses_rather_than_silently_dropping_a_row() {
 fn step_count_matches_the_spec_array() {
     let specs = steps::spec_json();
     let array = specs.as_array().expect("array");
-    assert_eq!(array.len(), 14, "steps::STEP_COUNT must track this");
+    assert_eq!(array.len(), 20, "14 KV steps then 6 transit steps");
 }
 
 /// The 0.1.0 step table: adapters' `unsupported_steps` and

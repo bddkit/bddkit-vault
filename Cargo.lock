@@ -113,6 +113,7 @@ name = "bddkit-vault"
 version = "0.1.1"
 dependencies = [
  "axum",
+ "base64",
  "bddkit-crate-json",
  "reqwest",
  "rustls",

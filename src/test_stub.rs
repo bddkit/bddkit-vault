@@ -20,6 +20,7 @@ use crate::clock::FakeClock;
 use crate::config::VaultConfig;
 use crate::kv::MountCache;
 use crate::login::{Session, build_client};
+use crate::test_stub_transit::{self, TransitState};
 
 pub(crate) struct Store {
     /// KV v2 "secret" mount: `rest -> versions`, `None` a soft-deleted one.
@@ -38,6 +39,7 @@ pub(crate) struct Store {
     /// The content-type header `patch_v2` last received, so a test can
     /// prove the KV layer sends a merge-patch, not a plain JSON PATCH.
     pub(crate) last_patch_content_type: Mutex<Option<String>>,
+    pub(crate) transit: TransitState,
 }
 
 impl Default for Store {
@@ -50,6 +52,7 @@ impl Default for Store {
             refuse_write: AtomicBool::new(false),
             logins: AtomicU32::new(0),
             last_patch_content_type: Mutex::new(None),
+            transit: TransitState::default(),
         }
     }
 }
@@ -73,6 +76,7 @@ pub(crate) fn spawn_stub() -> (String, Arc<Store>) {
             "/v1/oldkv/{*rest}",
             get(read_v1).post(write_v1).delete(delete_v1),
         )
+        .merge(test_stub_transit::routes())
         .with_state(app_store);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
