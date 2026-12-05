@@ -276,6 +276,34 @@ fn a_transit_step_with_and_without_context_matches_through_the_real_host() {
     assert!(junit.contains("I create"), "{junit}");
 }
 
+/// The seven transit assertions, in the forms the epic names, are matched by
+/// the real host and reach the plugin: `should use key version` needs no
+/// server and passes, the other six fail there with class `input` (the stub
+/// has no transit key).
+#[test]
+fn the_transit_assertions_match_through_the_real_host() {
+    let bin = require_bddkit!();
+    let (address, _revokes) = common::spawn_vault_stub();
+    let ct = "vault:v1:YWJj";
+    let steps = [
+        format!("vault transit key \"pii\" should decrypt \"{ct}\" to \"x\""),
+        format!("vault transit key \"pii\" should decrypt \"{ct}\" to \"x\" with context \"c\""),
+        format!("vault transit key \"pii\" should not decrypt \"{ct}\""),
+        format!("vault transit key \"pii\" should not decrypt \"{ct}\" with context \"c\""),
+        format!("vault transit ciphertext \"{ct}\" should use key version 1"),
+        "vault transit key \"pii\" should have latest version 1".to_string(),
+        "vault transit key \"pii\" should have min decryption version 1".to_string(),
+    ];
+    let mut feature = "Feature: transit assertions\n".to_string();
+    for (i, step) in steps.iter().enumerate() {
+        feature.push_str(&format!("  Scenario: s{i}\n    Then {step}\n"));
+    }
+    let cfg = vault_project("transit-assert", &main_run(&address), &feature);
+    let (code, stdout, junit) = run_with_junit(&bin, &cfg);
+    assert_eq!(code, 1, "{stdout}");
+    assert_eq!(junit.matches("type=\"input\"").count(), 6, "{junit}");
+}
+
 /// A `shared` instance (`eager_init`) logged in, interrupted mid-scenario:
 /// `bddkit_drop_instance` runs from the host's interrupt sweep rather than
 /// from the normal end-of-run drain, and the issue names this path

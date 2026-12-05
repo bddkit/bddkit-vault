@@ -42,7 +42,7 @@ fn the_manifest_is_what_the_host_loads() {
     );
     let steps = call(bddkit_list_steps());
     let steps = steps.as_array().expect("an array");
-    assert_eq!(steps.len(), 20, "{steps:?}");
+    assert_eq!(steps.len(), 27, "{steps:?}");
     assert!(
         steps
             .iter()

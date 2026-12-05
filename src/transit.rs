@@ -28,7 +28,7 @@ fn path(ctx: &Ctx, action: &str, key: &str) -> String {
 
 /// `transit/keys/<key>`: whether the key is there. `Err` keeps the status,
 /// so a step can tell a 404 (no key) from a 403 (read forbidden).
-pub fn read_key(ctx: &Ctx, key: &str) -> Result<(), CallError> {
+pub fn read_key(ctx: &Ctx, key: &str) -> Result<Value, CallError> {
     request(
         ctx,
         &reqwest::Method::GET,
@@ -36,7 +36,33 @@ pub fn read_key(ctx: &Ctx, key: &str) -> Result<(), CallError> {
         None,
         JSON,
     )
-    .map(|_| ())
+}
+
+/// What `transit/keys/<key>` says about the key's versions.
+pub struct KeyInfo {
+    pub latest: u64,
+    pub min_decryption: u64,
+}
+
+/// The key's latest version, the highest number of the `keys` map (both
+/// servers return it), and its minimum decryption version. Read afresh on
+/// every call: another file may rotate the key between two attempts.
+pub fn read_key_info(ctx: &Ctx, key: &str) -> Result<KeyInfo, CallError> {
+    let reply = read_key(ctx, key)?;
+    let data = &reply["data"];
+    let latest = data["keys"]
+        .as_object()
+        .and_then(|keys| keys.keys().filter_map(|k| k.parse::<u64>().ok()).max())
+        .ok_or_else(|| {
+            CallError::Other("the key reply has no versions in data.keys".to_string())
+        })?;
+    let min_decryption = data["min_decryption_version"].as_u64().ok_or_else(|| {
+        CallError::Other("the key reply has no data.min_decryption_version".to_string())
+    })?;
+    Ok(KeyInfo {
+        latest,
+        min_decryption,
+    })
 }
 
 fn body(field: &str, value: &str, context: Option<&str>) -> Value {
@@ -74,20 +100,42 @@ pub fn encrypt(
     post(ctx, "encrypt", key, body, "ciphertext")
 }
 
-/// The plaintext, decoded. A reply that is not UTF-8 text is `CallError::Input`.
+/// What a decrypt gave: the plaintext, or bytes that are not UTF-8 text
+/// (never shown, in any encoding).
+pub enum Decrypted {
+    Text(String),
+    NotText,
+}
+
+/// The decrypt request itself; an assertion tells `NotText` from a refusal.
+pub fn decrypt_outcome(
+    ctx: &Ctx,
+    key: &str,
+    ciphertext: &str,
+    context: Option<&str>,
+) -> Result<Decrypted, CallError> {
+    let body = body("ciphertext", ciphertext, context);
+    let encoded = post(ctx, "decrypt", key, body, "plaintext")?;
+    let bytes = STANDARD
+        .decode(&encoded)
+        .map_err(|_| CallError::Other("the decrypt reply is not base64".to_string()))?;
+    Ok(String::from_utf8(bytes).map_or(Decrypted::NotText, Decrypted::Text))
+}
+
+/// The plaintext, decoded, for the `decrypt` action: a reply that is not
+/// UTF-8 text cannot go into a variable, so it is `CallError::Input`.
 pub fn decrypt(
     ctx: &Ctx,
     key: &str,
     ciphertext: &str,
     context: Option<&str>,
 ) -> Result<String, CallError> {
-    let body = body("ciphertext", ciphertext, context);
-    let encoded = post(ctx, "decrypt", key, body, "plaintext")?;
-    let bytes = STANDARD
-        .decode(&encoded)
-        .map_err(|_| CallError::Other("the decrypt reply is not base64".to_string()))?;
-    String::from_utf8(bytes)
-        .map_err(|_| CallError::Input("the decrypted plaintext is not UTF-8 text".to_string()))
+    match decrypt_outcome(ctx, key, ciphertext, context)? {
+        Decrypted::Text(text) => Ok(text),
+        Decrypted::NotText => Err(CallError::Input(
+            "the decrypted plaintext is not UTF-8 text".to_string(),
+        )),
+    }
 }
 
 pub fn rewrap(
