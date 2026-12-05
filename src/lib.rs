@@ -2,7 +2,8 @@
 //! OpenBao. Written against docs/plugin-authoring.md; it must never need the
 //! host's source.
 //!
-//! The KV steps (`steps.rs`) are the first real ones (phase 2 adds transit);
+//! The steps come in families (`steps.rs` routes by index; `kv_steps.rs` is
+//! the first, phase 2 adds transit), sharing one call layer (`call.rs`);
 //! `init` and `drop` do the token's login lifecycle (`login.rs`), and the KV
 //! preflight (`kv.rs`) resolves a path's mount and version once, caching it
 //! on the `Handle`. `bddkit_probe_config` (`probe.rs`) is the live,
@@ -11,9 +12,11 @@
 //! `bddkit_select_instance` and `bddkit_failure_context`: the host refuses a
 //! `shared` plugin that does when the run has more than one worker.
 
+mod call;
 mod clock;
 mod config;
 mod kv;
+mod kv_steps;
 mod login;
 mod probe;
 mod provider;
@@ -109,8 +112,8 @@ pub extern "C" fn bddkit_manifest() -> *mut c_char {
 }
 
 /// The index of a step is its identity, so the array grows by appending.
-/// `steps::spec_json` and `steps::route` are kept in that one file so the
-/// array and the dispatch `match` cannot drift apart.
+/// `steps::spec_json` concatenates each family's own array and `steps::route`
+/// picks the family by the same index ranges, so the two cannot drift apart.
 #[unsafe(no_mangle)]
 pub extern "C" fn bddkit_list_steps() -> *mut c_char {
     guard("envelope", || steps::spec_json().to_string())
@@ -300,7 +303,7 @@ pub extern "C" fn bddkit_dispatch(
             }
         };
         let request = steps::Request::parse(&value);
-        let kv_ctx = kv::Ctx {
+        let kv_ctx = call::Ctx {
             cfg: &h.cfg,
             http: &h.http,
             session: &h.session,

@@ -1,5 +1,5 @@
 //! Provider adapters: everything server-specific. The login path and body
-//! (`login.rs`) and the KV preflight (`kv.rs`) are already shared by both
+//! (`login.rs`) and the call layer (`call.rs`) are already shared by both
 //! providers; the transit ciphertext format arrives with phase 2. `vault`
 //! and `openbao` delegate to one shared implementation, so a new provider is
 //! a new adapter, never an `if` in a step. This module is the adapter,

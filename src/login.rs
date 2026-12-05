@@ -240,8 +240,8 @@ impl From<String> for RequestError {
 /// (never reached the server, or the server answered sealed/standby) or for
 /// any other reason. Carries no `status`: by the time a failure reaches this
 /// type the only decision left is `not_yet`/`transport` vs the plugin
-/// default, which the variant alone answers (`kv.rs`'s `From<SessionError>
-/// for KvError` matches it directly).
+/// default, which the variant alone answers (`call.rs`'s `From<SessionError>
+/// for CallError` matches it directly).
 #[derive(Debug)]
 pub(crate) enum SessionError {
     Transport(String),
@@ -354,9 +354,9 @@ pub(crate) struct Call<'a> {
 /// requires, and the token header when there is one to send. The real
 /// exchange — status and response text included, on every exit path, not
 /// only a failing one — is appended to `record` as it happens, never
-/// reconstructed afterwards: `kv.rs`'s `Failure`/`Ctx.recorded` and the
+/// reconstructed afterwards: `call.rs`'s `Ctx.recorded` and the
 /// login/renewal path (`Session::ensure`/`on_forbidden`) share this one
-/// site. `pub(crate)`: the KV layer (`kv.rs`) and `probe.rs` build on it
+/// site. `pub(crate)`: the call layer (`call.rs`) and `probe.rs` build on it
 /// too (the latter always with `record: None`).
 pub(crate) async fn request_json(
     http: &reqwest::Client,

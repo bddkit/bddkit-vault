@@ -15,9 +15,10 @@ use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use serde_json::{Value, json};
 
+use crate::call::Ctx;
 use crate::clock::FakeClock;
 use crate::config::VaultConfig;
-use crate::kv::{Ctx, MountCache};
+use crate::kv::MountCache;
 use crate::login::{Session, build_client};
 
 pub(crate) struct Store {
