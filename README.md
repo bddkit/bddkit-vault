@@ -116,6 +116,17 @@ A key or secret path with a `.` or `..` segment (also as `%2e`), a `\`, `?`, `#`
 
 An unknown field, a repeated field or a value that is not `true` or `false` is fatal `input` before any request. `create` reads the key first and is not race-free across parallel files: two files that create the same key can both see it absent. Rotation and `min decryption version` change the key for every file that uses it, so files of one run that share a key belong in a `@serial` chain; a key per run (`I create vault transit key "orders-<<run_id>>"`) only keeps separate runs that share one Vault apart. `create` and `ensure` need read permission on `transit/keys/<key>`: a forbidden read stops them with class `input` rather than guessing whether the key exists.
 
+### Policies
+
+| Step | Effect |
+|---|---|
+| `I create vault policy "<name>":` + doc string | creates the ACL policy from the HCL in the doc string; fatal `input` when it already exists |
+| `I ensure vault policy "<name>":` + doc string | creates the policy when absent; the same text passes (every run of whitespace counts as one space, HCL is not parsed), a different text is fatal `input` naming both |
+| `I delete vault policy "<name>"` | reads the policy first, then deletes it; fatal `input` when it does not exist (the server itself answers 204 to deleting a missing one) |
+| `I ensure vault policy "<name>" is absent` | deletes the policy; one that is not there passes |
+
+The server refuses to delete `root` and `default`: that is fatal `input` too. Policies are global to the server, and `create` and `ensure` read first, so they are not race-free across parallel files: two that both see the policy absent both write it, and the last text wins. Name a policy with `<<run_id>>` or put the files in one `@serial` chain.
+
 ### Transit and masking
 
 The host masks by value, and only values it already knows are sensitive (see the previous section). The plugin never quotes a plaintext, a context or a ciphertext in an error, and its evidence shows a decrypted value as text, never as base64, so the host's masking applies to it. The consequences for what a scenario writes:
@@ -161,4 +172,4 @@ BDDKIT_VAULT_ADDR=http://127.0.0.1:8300 BDDKIT_VAULT_PROVIDER=openbao \
   bddkit run --config examples/vault.yaml
 ```
 
-`examples/features/kv.feature` runs every KV step and assertion; `examples/features/login.feature` runs one write and one read under each of `approle`, `jwt` and `kubernetes`, proving the login itself produced a token the server accepted; `examples/features/transit.feature` is the personal-data case end to end (create a key, encrypt, store the ciphertext in KV, read it back and decrypt it, rotate, see the new version prefix and the old ciphertext still decrypt, rewrap, raise the minimum version) as the `approle` instance, then a derived key and its context, and the key-management steps. CI runs every file against the latest and the previous minor of each server.
+`examples/features/kv.feature` runs every KV step and assertion; `examples/features/login.feature` runs one write and one read under each of `approle`, `jwt` and `kubernetes`, proving the login itself produced a token the server accepted; `examples/features/policy.feature` creates, ensures, deletes and ensures the absence of ACL policies on the root-token instance; `examples/features/transit.feature` is the personal-data case end to end (create a key, encrypt, store the ciphertext in KV, read it back and decrypt it, rotate, see the new version prefix and the old ciphertext still decrypt, rewrap, raise the minimum version) as the `approle` instance, then a derived key and its context, and the key-management steps. CI runs every file against the latest and the previous minor of each server.
