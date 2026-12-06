@@ -70,8 +70,8 @@ jobs:
           export BDDKIT_BIN="$RUNNER_TEMP/bddkit-host/bin/bddkit"
           cargo test --locked
 
-  # The integration matrix: the examples (KV steps, and a login+write+read
-  # under every non-token method) against the latest and the previous minor
+  # The integration matrix: the examples (KV and transit steps, and a
+  # login+write+read under every non-token method) against the latest and the previous minor
   # of each server, per bddkit/bddkit-vault#1. Each job starts both servers
   # plus the Smocker mock of the Kubernetes TokenReview call, so one run of
   # the examples against each covers "every integration test runs on both".
