@@ -1,6 +1,6 @@
 # bddkit-vault
 
-A bddkit plugin for HashiCorp Vault and OpenBao: KV secrets (write, patch, delete, destroy, read and assertions) and role-based login (token, AppRole, JWT, Kubernetes). Transit steps are a later phase.
+A bddkit plugin for HashiCorp Vault and OpenBao: KV secrets (write, patch, delete, destroy, read and assertions) and transit (encrypt, decrypt, rewrap, the assertions a service's encryption needs and key management), and role-based login (token, AppRole, JWT, Kubernetes).
 
 It speaks the Vault HTTP API, so it works unchanged against OpenBao too: set `provider: openbao`. `provider` selects which server's adapter this plugin uses — today that is the name in `doctor --live`'s detail (`Vault 2.2.2 (unsealed) as …` / `OpenBao 2.7.3 (unsealed) as …`) and the (currently empty, for both) list of steps a future phase's adapter may not support on one server — but it is never detected from the server itself, so set it to match whichever one `address` actually points at.
 
@@ -86,6 +86,22 @@ The two lists share only the word `secret`; otherwise they do not overlap, and n
 
 Every assertion reads the server again on each attempt, so `I expect the next assertion to pass within 5 seconds` waits for a value someone else writes.
 
+### Transit
+
+The key must exist: no step creates one implicitly, only `I create` / `I ensure` below do, and `I encrypt` on a missing key is fatal `input`. A derived key takes the `with context "<context>"` form of every step here; without a context a derived key's decrypt is fatal `input` rather than a refusal. A context given to a key that is not derived is ignored by the server. The plaintext is text (UTF-8); the plugin sends it base64-encoded and decodes the answer, so a variable always holds the text. A ciphertext is the server's `vault:v<N>:…` string; only the provider adapter parses it.
+
+| Step | Effect |
+|---|---|
+| `I encrypt "<text>" with vault transit key "<key>" into "<name>"` | stores the ciphertext in a scenario variable; the key is read first |
+| `I decrypt "<ciphertext>" with vault transit key "<key>" into "<name>"` | stores the plaintext in a scenario variable |
+| `I rewrap "<ciphertext>" with vault transit key "<key>" into "<name>"` | re-encrypts under the key's latest version without exposing the plaintext |
+| `vault transit key "<key>" should decrypt "<ciphertext>" to "<text>"` | reads again on every attempt; a mismatch shows the expected and the actual text |
+| `vault transit key "<key>" should not decrypt "<ciphertext>"` | the server refuses the ciphertext (a version below the key's minimum, another key, a wrong context); a key that does not exist, or a derived key asked without a context, is fatal `input` instead |
+| `vault transit ciphertext "<ciphertext>" should use key version <n>` | reads the version off the ciphertext, no request |
+| `vault transit key "<key>" should have latest version <n>` / `should have min decryption version <n>` | reads the key on every attempt |
+
+Each of the encrypt, decrypt, rewrap and `should (not) decrypt` steps also exists with `with context "<context>"` at the end.
+
 ### Transit keys
 
 | Step | Effect |
@@ -100,6 +116,21 @@ A key or secret path with a `.` or `..` segment (also as `%2e`), a `\`, `?`, `#`
 
 An unknown field, a repeated field or a value that is not `true` or `false` is fatal `input` before any request. `create` reads the key first and is not race-free across parallel files: two files that create the same key can both see it absent. Rotation and `min decryption version` change the key for every file that uses it, so files of one run that share a key belong in a `@serial` chain; a key per run (`I create vault transit key "orders-<<run_id>>"`) only keeps separate runs that share one Vault apart. `create` and `ensure` need read permission on `transit/keys/<key>`: a forbidden read stops them with class `input` rather than guessing whether the key exists.
 
+### Transit and masking
+
+The host masks by value, and only values it already knows are sensitive (see the previous section). The plugin never quotes a plaintext, a context or a ciphertext in an error, and its evidence shows a decrypted value as text, never as base64, so the host's masking applies to it. The consequences for what a scenario writes:
+
+- A plaintext written in a step (`I encrypt "ada@example.com" …`) is step text, printed as written. Take it from a variable instead when it is sensitive.
+- A decrypted plaintext lands in the variable you name. It is masked when that name carries a `privacy.words` word (`I decrypt "<<stored>>" with vault transit key "app-pii" into "customer_secret"`), and from then on, as a value, wherever it reappears in that file's output; otherwise it prints as written.
+- The one place the plugin shows plaintext on purpose is the mismatch of `should decrypt`: the expected and the actual text, so a failure is readable. A scenario that must not print them does not use that step on real personal data.
+
+### Parallel files and cleanup
+
+- **Names.** A key name with `<<run_id>>` (`app-pii-<<run_id>>`) keeps separate runs that share one server apart. It does not separate the files of one run: they all see the same run id.
+- **Shared keys.** Rotation and `min decryption version` change a key for every file that uses it. Files of one run that share a key take one tag, `@serial(pii)`, and run one after another; a key a single file owns needs nothing.
+- **Cleanup.** Keys, like KV secrets, stay on the server until a step removes them: end a scenario with `I destroy vault transit key "<key>"` (and `I destroy vault secret …`). A failed scenario stops before its cleanup, so name everything with `<<run_id>>`: what a failed run left behind is recognisable by its old run id.
+- **Dev servers.** `examples/setup.sh` is where a stand enables `transit/` and gives the roles a policy for it; a scenario can rely on neither being absent.
+
 ### Logins
 
 The login itself has no step: it happens when the host initialises the instance (`eager_init`) and again, lazily, before a request once the lease is two thirds elapsed. `I use "<name>" vault` switches which already-live instance the next steps use; the KV steps above are what actually exercise whichever method that instance is configured with.
@@ -113,7 +144,7 @@ On a 403 from a KV request, past an already-successful login, the session confir
 
 ## Examples
 
-`examples/vault.yaml` declares one instance per login method against the same server — `docker-compose.yml` starts Vault and OpenBao in dev mode plus a Smocker mock for the Kubernetes `TokenReview` call, and `examples/setup.sh` configures AppRole, JWT and Kubernetes on a freshly started server. Run every command below from the repository root: `jwt_file` in `examples/vault.yaml` is a path relative to the working directory, not to the config file.
+`examples/vault.yaml` declares one instance per login method against the same server — `docker-compose.yml` starts Vault and OpenBao in dev mode plus a Smocker mock for the Kubernetes `TokenReview` call, and `examples/setup.sh` enables the transit engine and configures AppRole, JWT and Kubernetes on a freshly started server. Run every command below from the repository root: `jwt_file` in `examples/vault.yaml` is a path relative to the working directory, not to the config file.
 
 ```sh
 docker compose up --wait vault smocker
@@ -130,4 +161,4 @@ BDDKIT_VAULT_ADDR=http://127.0.0.1:8300 BDDKIT_VAULT_PROVIDER=openbao \
   bddkit run --config examples/vault.yaml
 ```
 
-`examples/features/kv.feature` runs every KV step and assertion; `examples/features/login.feature` runs one write and one read under each of `approle`, `jwt` and `kubernetes`, proving the login itself produced a token the server accepted. CI runs both files against the latest and the previous minor of each server.
+`examples/features/kv.feature` runs every KV step and assertion; `examples/features/login.feature` runs one write and one read under each of `approle`, `jwt` and `kubernetes`, proving the login itself produced a token the server accepted; `examples/features/transit.feature` is the personal-data case end to end (create a key, encrypt, store the ciphertext in KV, read it back and decrypt it, rotate, see the new version prefix and the old ciphertext still decrypt, rewrap, raise the minimum version) as the `approle` instance, then a derived key and its context, and the key-management steps. CI runs every file against the latest and the previous minor of each server.
