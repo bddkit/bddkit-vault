@@ -599,8 +599,8 @@ fn step_count_matches_the_spec_array() {
     let array = specs.as_array().expect("array");
     assert_eq!(
         array.len(),
-        34,
-        "14 KV steps, 6 transit actions, 7 transit assertions, 7 transit key steps"
+        38,
+        "14 KV steps, 6 transit actions, 7 transit assertions, 7 transit key steps, 4 policy steps"
     );
 }
 
@@ -614,6 +614,18 @@ fn the_first_fourteen_steps_are_the_0_1_0_table_byte_for_byte() {
     assert_eq!(
         kv.to_string(),
         include_str!("../tests/fixtures/kv-steps-0.1.0.json")
+    );
+}
+
+/// The 0.2.0 table (KV, transit, transit keys): the policy family only
+/// appends (phase 3 invariant 1).
+#[test]
+fn the_first_thirty_four_steps_are_the_0_2_0_table_byte_for_byte() {
+    let specs = steps::spec_json();
+    let table = Value::Array(specs.as_array().expect("array")[..34].to_vec());
+    assert_eq!(
+        table.to_string(),
+        include_str!("../tests/fixtures/steps-0.2.0.json")
     );
 }
 

@@ -18,6 +18,8 @@ mod config;
 mod kv;
 mod kv_steps;
 mod login;
+mod policy;
+mod policy_steps;
 mod probe;
 mod provider;
 mod reply;
@@ -25,6 +27,8 @@ mod runtime;
 mod steps;
 #[cfg(test)]
 mod test_stub;
+#[cfg(test)]
+mod test_stub_policy;
 #[cfg(test)]
 mod test_stub_transit;
 mod transit;
