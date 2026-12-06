@@ -1,4 +1,4 @@
-# KV and login against Vault or OpenBao (the same HTTP API, so one config
+# KV, transit and login against Vault or OpenBao (the same HTTP API, so one config
 # works for both): started by docker-compose.yml, configured by setup.sh.
 #
 #   docker compose up --wait vault smocker

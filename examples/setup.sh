@@ -2,8 +2,8 @@
 # Configures a fresh dev-mode Vault or OpenBao (started by docker-compose.yml)
 # with every auth method the examples and the integration tests exercise:
 # AppRole, JWT (static public key) and Kubernetes (TokenReview against the
-# Smocker mock, no real cluster). KV v2 at `secret/` is already there in dev
-# mode, so this script does not touch it.
+# Smocker mock, no real cluster), and with the transit secrets engine. KV v2
+# at `secret/` is already there in dev mode, so this script does not touch it.
 #
 # Idempotent: every call is a PUT/POST that overwrites its own target, so
 # running it twice against the same server is harmless.
@@ -41,11 +41,26 @@ enable_if_absent() {
   fi
 }
 
+# Same shape as `enable_if_absent`, for a secrets engine: `sys/mounts`, not
+# `sys/auth`. Dev mode mounts KV v2 at `secret/` but not transit.
+enable_engine_if_absent() {
+  local engine_type="$1" path="$2" mounts
+  mounts="$(curl -fsS -H "X-Vault-Token: $ROOT_TOKEN" "$ADDR/v1/sys/mounts")"
+  if [[ "$mounts" != *"\"$path/\""* ]]; then
+    api POST "sys/mounts/$path" "{\"type\":\"$engine_type\"}" >/dev/null
+  fi
+}
+
 # One policy, shared by every non-root method: read/write the examples'
-# secrets, and the mount lookup the KV preflight needs on every path.
+# secrets and the transit keys (every key operation, encrypt, decrypt, rewrap
+# included, lives under `transit/`), and the mount lookup the KV preflight
+# needs on every path.
 api PUT "sys/policies/acl/examples" '{
-  "policy": "path \"secret/*\" { capabilities = [\"create\",\"read\",\"update\",\"delete\",\"list\"] }\npath \"sys/internal/ui/mounts/*\" { capabilities = [\"read\"] }"
+  "policy": "path \"secret/*\" { capabilities = [\"create\",\"read\",\"update\",\"delete\",\"list\"] }\npath \"transit/*\" { capabilities = [\"create\",\"read\",\"update\",\"delete\",\"list\"] }\npath \"sys/internal/ui/mounts/*\" { capabilities = [\"read\"] }"
 }' >/dev/null
+
+# --- Transit -----------------------------------------------------------
+enable_engine_if_absent transit transit
 
 # --- AppRole -------------------------------------------------------------
 # A custom role_id and secret_id, so examples/vault.yaml can hold a literal
@@ -129,4 +144,4 @@ if [ -n "$SMOCKER_ADMIN" ]; then
 YAML
 fi
 
-echo "setup.sh: $ADDR configured (approle, jwt, kubernetes)"
+echo "setup.sh: $ADDR configured (transit, approle, jwt, kubernetes)"
