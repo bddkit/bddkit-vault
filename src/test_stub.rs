@@ -20,6 +20,7 @@ use crate::clock::FakeClock;
 use crate::config::VaultConfig;
 use crate::kv::MountCache;
 use crate::login::{Session, build_client};
+use crate::test_stub_policy::{self, PolicyState};
 use crate::test_stub_transit::{self, TransitState};
 
 pub(crate) struct Store {
@@ -32,7 +33,7 @@ pub(crate) struct Store {
     /// (`lookup-self` and every KV route answer by it), as in `login.rs`'s
     /// stub: a test flips it to simulate a revoked token.
     pub(crate) token_alive: AtomicBool,
-    /// Unconditional 403 on the next KV write, independent of
+    /// Unconditional 403 on every KV or policy write, independent of
     /// `token_alive`: a live token's own real refusal.
     pub(crate) refuse_write: AtomicBool,
     pub(crate) logins: AtomicU32,
@@ -40,6 +41,7 @@ pub(crate) struct Store {
     /// prove the KV layer sends a merge-patch, not a plain JSON PATCH.
     pub(crate) last_patch_content_type: Mutex<Option<String>>,
     pub(crate) transit: TransitState,
+    pub(crate) policies: PolicyState,
 }
 
 impl Default for Store {
@@ -53,6 +55,7 @@ impl Default for Store {
             logins: AtomicU32::new(0),
             last_patch_content_type: Mutex::new(None),
             transit: TransitState::default(),
+            policies: PolicyState::default(),
         }
     }
 }
@@ -77,6 +80,7 @@ pub(crate) fn spawn_stub() -> (String, Arc<Store>) {
             get(read_v1).post(write_v1).delete(delete_v1),
         )
         .merge(test_stub_transit::routes())
+        .merge(test_stub_policy::routes())
         .with_state(app_store);
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {

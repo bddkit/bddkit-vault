@@ -338,6 +338,36 @@ fn the_transit_key_steps_match_through_the_real_host() {
     assert_eq!(junit.matches("type=\"input\"").count(), 7, "{junit}");
 }
 
+/// The four policy steps are matched by the real host, the doc-string forms
+/// apart from the plain ones; the stub has no policy routes, so each reaches
+/// the plugin and fails there, class `input` for all four.
+#[test]
+fn the_policy_steps_match_through_the_real_host() {
+    let bin = require_bddkit!();
+    let (address, _revokes) = common::spawn_vault_stub();
+    let doc =
+        "      \"\"\"\n      path \"secret/data/a\" { capabilities = [\"read\"] }\n      \"\"\"\n";
+    let steps = [
+        format!("I create vault policy \"billing\":\n{doc}"),
+        format!("I ensure vault policy \"billing\":\n{doc}"),
+        "I delete vault policy \"billing\"".to_string(),
+        "I ensure vault policy \"billing\" is absent".to_string(),
+    ];
+    let mut feature = "Feature: policies\n".to_string();
+    for (i, step) in steps.iter().enumerate() {
+        feature.push_str(&format!("  Scenario: s{i}\n    Given {step}\n"));
+    }
+    let cfg = vault_project("policies", &main_run(&address), &feature);
+    let (code, stdout, junit) = run_with_junit(&bin, &cfg);
+    assert_eq!(code, 1, "{stdout}");
+    assert!(
+        !stdout.contains("undefined") && !stdout.contains("no step matches"),
+        "{stdout}"
+    );
+    assert_eq!(junit.matches("<testcase").count(), 4, "{junit}");
+    assert_eq!(junit.matches("type=\"input\"").count(), 4, "{junit}");
+}
+
 /// A `shared` instance (`eager_init`) logged in, interrupted mid-scenario:
 /// `bddkit_drop_instance` runs from the host's interrupt sweep rather than
 /// from the normal end-of-run drain, and the issue names this path
