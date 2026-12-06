@@ -368,6 +368,49 @@ fn the_policy_steps_match_through_the_real_host() {
     assert_eq!(junit.matches("type=\"input\"").count(), 4, "{junit}");
 }
 
+/// `allow` and `deny` are matched by the real host with and without the
+/// optional `all of ` and with one or several capabilities; the stub has no
+/// mount to answer for the path, so each reaches the plugin and fails there.
+#[test]
+fn the_capability_steps_match_through_the_real_host() {
+    let bin = require_bddkit!();
+    let (address, _revokes) = common::spawn_vault_stub();
+    let steps = [
+        "vault should allow \"read\" on \"secret/app/x\"",
+        "vault should allow all of \"read, list\" on \"secret/app/x\"",
+        "vault should deny \"update\" on \"secret/app/x\"",
+        "vault should deny all of \"update, delete\" on \"secret/app/x\"",
+    ];
+    let mut feature = "Feature: capabilities\n".to_string();
+    for (i, step) in steps.iter().enumerate() {
+        feature.push_str(&format!("  Scenario: s{i}\n    Then {step}\n"));
+    }
+    let cfg = vault_project("capability-match", &main_run(&address), &feature);
+    let (code, stdout, junit) = run_with_junit(&bin, &cfg);
+    assert_eq!(code, 1, "{stdout}");
+    assert!(
+        !stdout.contains("undefined") && !stdout.contains("no step matches"),
+        "{stdout}"
+    );
+    assert_eq!(junit.matches("<testcase").count(), 4, "{junit}");
+}
+
+/// A capability name nobody has is refused before the first request (exit 2),
+/// naming it and the known ones: a typo would otherwise be a `deny` that
+/// passes for ever.
+#[test]
+fn an_unknown_capability_stops_the_run_before_any_request() {
+    let bin = require_bddkit!();
+    let (address, _revokes) = common::spawn_vault_stub();
+    let feature = "Feature: capabilities\n  Scenario: typo\n    Then vault should deny \"raed\" on \"secret/app/x\"\n";
+    let cfg = vault_project("capability-typo", &main_run(&address), feature);
+    let (code, stdout, stderr) = common::run(&bin, &cfg, &[]);
+    assert_eq!(code, 2, "{stdout}{stderr}");
+    let text = format!("{stdout}{stderr}");
+    assert!(text.contains("raed"), "{text}");
+    assert!(text.contains("create, read, update"), "{text}");
+}
+
 /// A `shared` instance (`eager_init`) logged in, interrupted mid-scenario:
 /// `bddkit_drop_instance` runs from the host's interrupt sweep rather than
 /// from the normal end-of-run drain, and the issue names this path

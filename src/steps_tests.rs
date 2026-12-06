@@ -599,8 +599,8 @@ fn step_count_matches_the_spec_array() {
     let array = specs.as_array().expect("array");
     assert_eq!(
         array.len(),
-        38,
-        "14 KV steps, 6 transit actions, 7 transit assertions, 7 transit key steps, 4 policy steps"
+        40,
+        "14 KV steps, 6 transit actions, 7 transit assertions, 7 transit key steps, 4 policy steps, 2 capability checks"
     );
 }
 
@@ -648,6 +648,7 @@ fn a_later_family_gets_its_local_index_and_no_kv_preflight() {
         steps::Family {
             specs: probe_specs,
             route: probe_route,
+            validate: |_, _| Ok(()),
         },
     ];
     let probe = steps::step_count_of(&families) - 1;

@@ -12,7 +12,7 @@ use axum::Router;
 use axum::extract::{Path, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use serde_json::{Value, json};
 
 use crate::test_stub::Store;
@@ -24,6 +24,11 @@ pub(crate) struct PolicyState {
     pub(crate) writes: AtomicU32,
     /// Answers every read with a live token's own 403.
     pub(crate) refuse_read: AtomicBool,
+    /// What the token may do per API path, for `sys/capabilities-self`; a
+    /// path not in here is `["deny"]`, as on the real servers.
+    capabilities: Mutex<HashMap<String, Vec<String>>>,
+    /// The `paths` of every `sys/capabilities-self` request, in order.
+    asked: Mutex<Vec<Vec<String>>>,
 }
 
 impl Default for PolicyState {
@@ -38,6 +43,8 @@ impl Default for PolicyState {
             ])),
             writes: AtomicU32::new(0),
             refuse_read: AtomicBool::new(false),
+            capabilities: Mutex::default(),
+            asked: Mutex::default(),
         }
     }
 }
@@ -49,6 +56,25 @@ impl PolicyState {
 
     pub(crate) fn add(&self, name: &str, text: &str) {
         self.lock().insert(name.to_string(), text.to_string());
+    }
+
+    /// The `paths` of every `sys/capabilities-self` request so far.
+    pub(crate) fn asked(&self) -> Vec<Vec<String>> {
+        self.asked
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
+    }
+
+    /// The token's capabilities on one API path.
+    pub(crate) fn grant(&self, api_path: &str, capabilities: &[&str]) {
+        self.capabilities
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(
+                api_path.to_string(),
+                capabilities.iter().map(ToString::to_string).collect(),
+            );
     }
 }
 
@@ -103,9 +129,53 @@ async fn delete_policy(Path(name): Path<String>, State(store): State<Arc<Store>>
     StatusCode::NO_CONTENT.into_response()
 }
 
+async fn capabilities_self(State(store): State<Arc<Store>>, Json(body): Json<Value>) -> Response {
+    let paths: Vec<String> = body["paths"]
+        .as_array()
+        .map(|list| {
+            list.iter()
+                .filter_map(Value::as_str)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default();
+    if paths.is_empty() {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({ "errors": ["paths must be supplied"] })),
+        )
+            .into_response();
+    }
+    let granted = store
+        .policies
+        .capabilities
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    let data: serde_json::Map<String, Value> = paths
+        .iter()
+        .map(|path| {
+            let answer = granted
+                .get(path)
+                .cloned()
+                .unwrap_or_else(|| vec!["deny".to_string()]);
+            (path.clone(), json!(answer))
+        })
+        .collect();
+    drop(granted);
+    store
+        .policies
+        .asked
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .push(paths);
+    Json(json!({ "data": data })).into_response()
+}
+
 pub(crate) fn routes() -> Router<Arc<Store>> {
-    Router::new().route(
-        "/v1/sys/policies/acl/{name}",
-        get(read_policy).put(write_policy).delete(delete_policy),
-    )
+    Router::new()
+        .route("/v1/sys/capabilities-self", post(capabilities_self))
+        .route(
+            "/v1/sys/policies/acl/{name}",
+            get(read_policy).put(write_policy).delete(delete_policy),
+        )
 }

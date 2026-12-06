@@ -137,6 +137,17 @@ async fn mounts(
             StatusCode::OK,
             Json(json!({"data": {"path": "oldkv/", "options": {"version": "1"}}})),
         )
+    } else if path == "private"
+        || path.starts_with("private/")
+        || path.starts_with("transit/")
+        || path.starts_with("nowhere/")
+    {
+        // A token with nothing under the mount, or a mount that is not KV:
+        // the real servers answer 403 to the preflight.
+        (
+            StatusCode::FORBIDDEN,
+            Json(json!({"errors": ["preflight capability check returned 403"]})),
+        )
     } else {
         (
             StatusCode::NOT_FOUND,
