@@ -1,4 +1,4 @@
-# KV, transit and login against Vault or OpenBao (the same HTTP API, so one config
+# KV, transit, policies, capability checks and login against Vault or OpenBao (the same HTTP API, so one config
 # works for both): started by docker-compose.yml, configured by setup.sh.
 #
 #   docker compose up --wait vault smocker
@@ -37,6 +37,12 @@ resources:
       method: approle
       role_id: bddkit-vault-examples-role
       secret_id: bddkit-vault-examples-secret
+    billing:
+      address: "${BDDKIT_VAULT_ADDR:-http://127.0.0.1:8200}"
+      provider: "${BDDKIT_VAULT_PROVIDER:-vault}"
+      method: approle
+      role_id: bddkit-vault-billing-role
+      secret_id: bddkit-vault-billing-secret
     jwt:
       address: "${BDDKIT_VAULT_ADDR:-http://127.0.0.1:8200}"
       provider: "${BDDKIT_VAULT_PROVIDER:-vault}"
