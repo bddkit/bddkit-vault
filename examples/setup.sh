@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Configures a fresh dev-mode Vault or OpenBao (started by docker-compose.yml)
 # with every auth method the examples and the integration tests exercise:
-# AppRole, JWT (static public key) and Kubernetes (TokenReview against the
+# AppRole (a wide role and a narrow `billing` one), JWT (static public key) and Kubernetes (TokenReview against the
 # Smocker mock, no real cluster), and with the transit secrets engine. KV v2
 # at `secret/` is already there in dev mode, so this script does not touch it.
 #
@@ -86,6 +86,30 @@ api POST "auth/approle/role/examples/custom-secret-id" '{
   "secret_id": "bddkit-vault-examples-secret"
 }' >/dev/null
 
+# --- A narrow role, for the capability checks ---------------------------
+# What a real service holds: its own paths and nothing else, with no mount
+# lookup grant. `examples/features/policy.feature` asks what this role may do
+# (`vault should allow` / `should deny`). A policy attached to a role is seen
+# only by a token issued after it, and the plugin logs in once per run, so the
+# policy is made here and not by a scenario.
+api PUT "sys/policies/acl/examples-billing" '{
+  "policy": "path \"secret/data/billing/*\" { capabilities = [\"read\"] }\npath \"secret/metadata/billing/*\" { capabilities = [\"list\"] }\npath \"transit/encrypt/billing\" { capabilities = [\"update\"] }"
+}' >/dev/null
+api POST "auth/approle/role/billing" '{
+  "token_policies": "examples-billing",
+  "token_ttl": "60s",
+  "token_max_ttl": "120s"
+}' >/dev/null
+api POST "auth/approle/role/billing/role-id" '{
+  "role_id": "bddkit-vault-billing-role"
+}' >/dev/null
+api POST "auth/approle/role/billing/secret-id/destroy" '{
+  "secret_id": "bddkit-vault-billing-secret"
+}' >/dev/null
+api POST "auth/approle/role/billing/custom-secret-id" '{
+  "secret_id": "bddkit-vault-billing-secret"
+}' >/dev/null
+
 # --- JWT (static public key, no external IdP) --------------------------
 enable_if_absent jwt jwt
 pubkey="$(cat "$SCRIPT_DIR/fixtures/jwt_public.pem")"
@@ -144,4 +168,4 @@ if [ -n "$SMOCKER_ADMIN" ]; then
 YAML
 fi
 
-echo "setup.sh: $ADDR configured (transit, approle, jwt, kubernetes)"
+echo "setup.sh: $ADDR configured (transit, approle, billing role, jwt, kubernetes)"

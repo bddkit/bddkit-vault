@@ -26,3 +26,25 @@ Feature: ACL policies
       """
     And I ensure vault policy "shop-<<run_id>>" is absent
     Then I ensure vault policy "shop-<<run_id>>" is absent
+
+  Scenario: A narrow role may do what its policy lists and nothing else
+    # The billing role's policy (examples/setup.sh) is what a real service would hold: read under secret/billing, list its metadata, encrypt with one key. No scenario can attach a policy to a role and have this token see it, since the plugin logs in once per run.
+    Given I use "billing" vault
+    Then vault should allow "read" on "secret/billing/stripe"
+    And vault should allow "list" on "secret/billing/stripe"
+    And vault should allow "read, list" on "secret/billing/stripe"
+    And vault should deny "create, update, delete" on "secret/billing/stripe"
+    # Another team's path: nothing at all.
+    And vault should deny all of "read, list" on "secret/shop/db"
+
+  Scenario: An encrypt-only service, checked on transit paths
+    Given I use "billing" vault
+    Then vault should allow "update" on "transit/encrypt/billing"
+    And vault should deny "update" on "transit/decrypt/billing"
+    And vault should deny "update" on "transit/keys/billing"
+
+  Scenario: The root token may do everything, so every allow passes
+    # The server answers "root" for it, which the plugin reads as every capability.
+    Given I use "main" vault
+    Then vault should allow "sudo" on "sys/policies/acl/anything"
+    And vault should allow "read, update, delete" on "secret/billing/stripe"
