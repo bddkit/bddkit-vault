@@ -127,6 +127,19 @@ An unknown field, a repeated field or a value that is not `true` or `false` is f
 
 The server refuses to delete `root` and `default`: that is fatal `input` too. Policies are global to the server, and `create` and `ensure` read first, so they are not race-free across parallel files: two that both see the policy absent both write it, and the last text wins. Name a policy with `<<run_id>>` or put the files in one `@serial` chain.
 
+### Capability checks
+
+| Step | Effect |
+|---|---|
+| `vault should allow (all of )"<capabilities>" on "<path>"` | the selected instance's token may do every listed capability on the path |
+| `vault should deny (all of )"<capabilities>" on "<path>"` | the token may do none of them; marked negative |
+
+`<capabilities>` is a comma-separated list (`"read, list"`); `all of ` is optional and changes nothing. The names are `create`, `read`, `update`, `patch`, `delete`, `list`, `sudo`, `subscribe`, `recover` and `scan`, the union of what Vault and OpenBao accept (`subscribe` and `recover` are Vault's, `scan` is OpenBao's; a server that does not know one never returns it, so a `deny` on it passes). A name nobody has, or `deny` or `root`, which are replies of the server and not capabilities, stops the run before the first request (exit 2) and lists the known names; a name that comes from a `<<variable>>` is checked when the step runs, as fatal `input`.
+
+The check is of the token of the instance the scenario selected, so to check what a service's role may do, declare an instance that logs in as that role and select it with `I use "<name>" vault`. One request to `sys/capabilities-self` answers every capability, and it asks the server again on every attempt, so a mismatch waits under polling like the other assertions. A failure names the API path Vault checked and what it allows (`deny "read, update" on "secret/shop/db" (API path "secret/data/shop/db"): Vault allows [read]`).
+
+Write the path as in `vault kv` (`secret/billing/stripe`), not `secret/data/billing/stripe`. On a KV v2 mount the plugin checks the API path a policy matches: `list` and `scan` on `<mount>/metadata/<path>`, every other capability on `<mount>/data/<path>`. A KV v2 path that already starts with `data/` or `metadata/` after the mount is refused as fatal `input`, since it would be checked as `secret/data/data/…` and a `deny` would pass for the wrong reason. Any other path is checked as written. So is a path whose mount the token cannot look up: the server answers 403 to that lookup both for a token with nothing under a KV mount, where every API path is denied anyway, and for most paths outside KV. The one gap is a policy that reaches a KV v2 mount only through a `+` or glob mount segment, which a `deny` could then pass wrongly. A path under no mount at all is checked as written too, so a `deny` on it passes.
+
 ### Transit and masking
 
 The host masks by value, and only values it already knows are sensitive (see the previous section). The plugin never quotes a plaintext, a context or a ciphertext in an error, and its evidence shows a decrypted value as text, never as base64, so the host's masking applies to it. The consequences for what a scenario writes:
