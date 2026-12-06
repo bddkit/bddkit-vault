@@ -7,6 +7,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1](https://github.com/bddkit/bddkit-vault/compare/v0.2.0...v0.2.1) - 2026-12-06
+
+### Added
+
+- *(capability)* vault should allow and should deny check a token's capabilities on a path ([#38](https://github.com/bddkit/bddkit-vault/pull/38))
+- *(policy)* create, ensure, delete and ensure-absent ACL policy steps ([#37](https://github.com/bddkit/bddkit-vault/pull/37))
+
+### Other
+
+- root and deny replies, role policy needs a new login, examples ([#39](https://github.com/bddkit/bddkit-vault/pull/39))
+- *(examples)* a narrow role and capability checks on both servers ([#39](https://github.com/bddkit/bddkit-vault/pull/39))
+- capability checks in the README and the layout ([#38](https://github.com/bddkit/bddkit-vault/pull/38))
+- policy steps in the README and the module layout ([#37](https://github.com/bddkit/bddkit-vault/pull/37))
+- *(examples)* policy scenarios, run on every server ([#37](https://github.com/bddkit/bddkit-vault/pull/37))
+
 ## [0.2.0](https://github.com/bddkit/bddkit-vault/compare/v0.1.1...v0.2.0) - 2026-12-06
 
 ### Added
