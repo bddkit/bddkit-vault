@@ -13,6 +13,8 @@
 //! `shared` plugin that does when the run has more than one worker.
 
 mod call;
+mod capability;
+mod capability_steps;
 mod clock;
 mod config;
 mod kv;
@@ -203,18 +205,23 @@ pub extern "C" fn bddkit_probe_config(request: *const c_char) -> *mut c_char {
 }
 
 /// Layer 1: a step no declared provider supports is rejected before the run.
-/// The decoded request is unused past this point — the question is answered
-/// entirely by which providers `bddkit_validate_config` has already seen,
-/// never by this particular step's own arguments — but it is still decoded
-/// inside the guard, like every request.
+/// That question is answered entirely by which providers
+/// `bddkit_validate_config` has already seen, never by this step's own
+/// arguments. Layer 1b: what the step's own family can refuse from its
+/// arguments alone (a capability name nobody has), slots left alone.
 #[unsafe(no_mangle)]
 pub extern "C" fn bddkit_validate_step(index: u32, request: *const c_char) -> *mut c_char {
     guard("envelope", move || {
-        let _ = input(request);
+        let raw = input(request);
         let declared = declared_providers();
         let adapters: Vec<&dyn provider::Adapter> =
             declared.iter().copied().map(provider::adapter).collect();
-        match provider::check_step(index, &adapters) {
+        let value: Value = match serde_json::from_str(&raw) {
+            Ok(value) => value,
+            Err(error) => return err(&format!("malformed request: {error}")),
+        };
+        let args = steps::Request::parse(&value).args;
+        match provider::check_step(index, &adapters).and_then(|()| steps::validate(index, &args)) {
             Ok(()) => ok(),
             Err(error) => err(&error),
         }
