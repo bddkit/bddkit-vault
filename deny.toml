@@ -1,0 +1,15 @@
+# What `cargo deny check advisories sources` fails on (.github/workflows/deny.yml).
+[graph]
+all-features = true
+
+[advisories]
+yanked = "deny"
+# The default looks at direct dependencies only.
+unsound = "all"
+# A warning, not a failure: the workflow passes `-W unmaintained`, which has no key here.
+unmaintained = "all"
+ignore = []
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

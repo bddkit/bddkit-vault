@@ -1,0 +1,23 @@
+name: Dependencies
+
+# A new advisory appears without any change to the code, hence the weekly run.
+on:
+  pull_request:
+  schedule:
+    - cron: "23 5 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  deny:
+    name: cargo deny
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-deny@0.22.3
+      # `-W unmaintained`: an unmaintained crate is reported and does not fail.
+      - run: cargo deny --locked check -W unmaintained advisories sources
