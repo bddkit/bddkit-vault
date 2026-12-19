@@ -28,7 +28,7 @@ Feature: ACL policies
     Then I ensure vault policy "shop-<<run_id>>" is absent
 
   Scenario: A narrow role may do what its policy lists and nothing else
-    # The billing role's policy (examples/setup.sh) is what a real service would hold: read under secret/billing, list its metadata, encrypt with one key. No scenario can attach a policy to a role and have this token see it, since the plugin logs in once per run.
+    # The billing role's policy (examples/setup.sh) is what a real service would hold: read under secret/billing, list its metadata, encrypt with one key. No scenario can attach a policy to a role and have this token see it, since the plugin logs in when the run starts and renews only late in a lease.
     Given I use "billing" vault
     Then vault should allow "read" on "secret/billing/stripe"
     And vault should allow "list" on "secret/billing/stripe"

@@ -10,7 +10,7 @@ It speaks the Vault HTTP API, so it works unchanged against OpenBao too: set `pr
 bddkit plugin install bddkit/bddkit-vault
 ```
 
-Written against plugin ABI 5, so it needs a bddkit that loads that generation (0.6.2 at the time of writing; CI's `HOST_TAG` names the exact version tested against).
+Written against plugin ABI 5, so it needs bddkit 0.6.1 or later, the first release that loads that generation (CI's `HOST_TAG` names the exact version tested against).
 
 ## Config
 
@@ -88,7 +88,7 @@ Every assertion reads the server again on each attempt, so `I expect the next as
 
 ### Transit
 
-The key must exist: no step creates one implicitly, only `I create` / `I ensure` below do, and `I encrypt` on a missing key is fatal `input`. A derived key takes the `with context "<context>"` form of every step here; without a context a derived key's decrypt is fatal `input` rather than a refusal. A context given to a key that is not derived is ignored by the server. The plaintext is text (UTF-8); the plugin sends it base64-encoded and decodes the answer, so a variable always holds the text. A ciphertext is the server's `vault:v<N>:…` string; only the provider adapter parses it.
+The key must exist: no step creates one implicitly, only `I create` / `I ensure` below do, and `I encrypt` on a missing key is fatal `input`. A derived key takes the `with context "<context>"` form of every step here; without a context a derived key's decrypt is fatal `input` rather than a refusal. A context given to a key that is not derived is ignored by the server: the step passes, with no failure class. The plaintext is text (UTF-8); the plugin sends it base64-encoded and decodes the answer, so a variable always holds the text. A ciphertext is the server's `vault:v<N>:…` string; only the provider adapter parses it.
 
 | Step | Effect |
 |---|---|
@@ -140,7 +140,7 @@ The check is of the token of the instance the scenario selected, so to check wha
 
 Write the path as in `vault kv` (`secret/billing/stripe`), not `secret/data/billing/stripe`. On a KV v2 mount the plugin checks the API path a policy matches: `list` and `scan` on `<mount>/metadata/<path>`, every other capability on `<mount>/data/<path>`. A KV v2 path that already starts with `data/` or `metadata/` after the mount is refused as fatal `input`, since it would be checked as `secret/data/data/…` and a `deny` would pass for the wrong reason. Any other path is checked as written. So is a path whose mount the token cannot look up: the server answers 403 to that lookup both for a token with nothing under a KV mount, where every API path is denied anyway, and for most paths outside KV. The one gap is a policy that reaches a KV v2 mount only through a `+` or glob mount segment, which a `deny` could then pass wrongly. A path under no mount at all is checked as written too, so a `deny` on it passes.
 
-The server answers `root` for a root token and `deny` for a token with nothing on the path. The plugin reads `root` as every capability, so every `allow` passes and every `deny` fails for it, and `deny` as none. A policy attached to a role is seen only by a token issued after the attachment, and the plugin logs in once per run, so a scenario cannot make a policy and then check what a role gets from it: the policy and the role belong in the stand's setup (`examples/setup.sh`), the scenario checks them.
+The server answers `root` for a root token and `deny` for a token with nothing on the path. The plugin reads `root` as every capability, so every `allow` passes and every `deny` fails for it, and `deny` as none. A policy attached to a role is seen only by a token issued after the attachment, and the plugin logs in when the run starts and again only when the lease is two thirds gone (see Logins), so a scenario cannot make a policy and then check what a role gets from it: the policy and the role belong in the stand's setup (`examples/setup.sh`), the scenario checks them.
 
 ### Transit and masking
 
@@ -166,7 +166,7 @@ The login itself has no step: it happens when the host initialises the instance 
 - **`jwt`**: a JWT, validated against a static public key or an external issuer the method's role is configured for. **Use this one for CI**: `jwt_file` is read fresh on every login, so a CI provider's own workload-identity/OIDC token (fetched into a file, for example GitHub Actions' `ACTIONS_ID_TOKEN_REQUEST_URL` call, or GitLab's `id_tokens`, which arrives as an environment variable and fits `jwt: ${...}` just as well) needs no long-lived secret stored anywhere, and a token that rotates keeps working without a restart.
 - **`kubernetes`**: a service account token (`jwt_file`, defaulting to the in-cluster path), validated by the server's own call to the Kubernetes API (`TokenReview`) against `bound_service_account_names` / `_namespaces` of the role. This plugin never talks to Kubernetes itself.
 
-On a 403 from a KV request, past an already-successful login, the session confirms with `lookup-self` (which treats either a 401 or a 403 there as "dead") whether the token itself died or the request was simply refused; a dead token under `approle`, `jwt` or `kubernetes` gets exactly one fresh login and the request is retried once. `method: token` has nothing to re-obtain: the same check still runs, but it fails the request outright instead of retrying, naming a role-based method as the way out.
+On a 403 from a KV request, past an already-successful login, the session confirms with `lookup-self` (which treats either a 401 or a 403 there as "dead") whether the token itself died or the request was simply refused; a dead token under `approle`, `jwt` or `kubernetes` gets exactly one fresh login and the request is retried once. `method: token` has nothing to re-obtain: the same check still runs, but it fails the request outright instead of retrying, naming a role-based method as the way out. That failure is class `plugin`, since the reply names none. When the token is alive, the 403 is a real refusal (a policy gap) and is class `input`, under every method.
 
 ## Examples
 
