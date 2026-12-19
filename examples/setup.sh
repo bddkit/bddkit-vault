@@ -90,8 +90,8 @@ api POST "auth/approle/role/examples/custom-secret-id" '{
 # What a real service holds: its own paths and nothing else, with no mount
 # lookup grant. `examples/features/policy.feature` asks what this role may do
 # (`vault should allow` / `should deny`). A policy attached to a role is seen
-# only by a token issued after it, and the plugin logs in once per run, so the
-# policy is made here and not by a scenario.
+# only by a token issued after it, and the plugin logs in when the run starts (and renews only late in a
+# lease), so the policy is made here and not by a scenario.
 api PUT "sys/policies/acl/examples-billing" '{
   "policy": "path \"secret/data/billing/*\" { capabilities = [\"read\"] }\npath \"secret/metadata/billing/*\" { capabilities = [\"list\"] }\npath \"transit/encrypt/billing\" { capabilities = [\"update\"] }"
 }' >/dev/null
