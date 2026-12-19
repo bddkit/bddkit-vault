@@ -7,6 +7,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.2](https://github.com/bddkit/bddkit-vault/compare/v0.2.1...v0.2.2) - 2026-12-19
+
+### Fixed
+
+- *(deps)* update crates with RustSec advisories or yanked versions
+
+### Other
+
+- state the minimum bddkit, one login story, failure classes of a 403 and a stray context ([#44](https://github.com/bddkit/bddkit-vault/pull/44))
+- check dependencies with cargo deny
+
 ## [0.2.1](https://github.com/bddkit/bddkit-vault/compare/v0.2.0...v0.2.1) - 2026-12-06
 
 ### Added
