@@ -21,7 +21,7 @@ exclude = ["/.github", "/.idea"]
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-bddkit-crate-json = "0.1"
+bddkit-crate-json = "0.2"
 # Already in the lock through reqwest; declared directly for the transit
 # steps, which base64-encode plaintext and context and decode plaintext.
 base64 = "0.23"
